@@ -12,6 +12,8 @@ pub struct Ask {
     fonts: Option<str>
     @cli.Command(long: "against", help: "Compare every picture with the one of the same name in this folder, pixel by pixel")
     against: Option<str>
+    @cli.Command(long: "layout", help: "Print where each chart puts its scales and bars")
+    layout: bool
 }
 
 priv fn font_at(path: str) -> chart.font.Font needs { std.sys.Fs } fails { std.sys.IoError, chart.font.BadFont } {
@@ -35,7 +37,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         for path in ask.charts {
             let name = stem(path)
             let picture = match move (try chart.read.chart_of(std.sys.Fs.read(path)?)) {
-                .Ok(c) => painter.draw(c)?
+                .Ok(c) => {
+                    if ask.layout {
+                        let l = painter.layout(c)?
+                        std.sys.Stdio.write_out("$name: axis ${l.axis} foot ${l.foot} spacing ${l.time.spacing} first ${l.time.x(0)}\n")?
+                    }
+                    painter.draw(c)?
+                }
                 .Err(e) => return complain("$path: ${e.at} ${e.why}")
             }
             let drawn = image.Image { w: picture.w, h: picture.h, pixels: move picture.px }
@@ -51,7 +59,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     } catch {
         std.sys.IoError { kind, path } => complain("$path: ${std.text.show(kind)}")
         chart.font.BadFont { .. } => complain("the font pack is broken")
-        chart.draw.Unfit.TooBig => complain("a chart must be 1 to 16384 pixels wide and high")
+        chart.draw.Unfit.Size => complain("a chart must be 2 to 16384 pixels wide and high")
         chart.draw.Unfit.FontSize => complain("the font size must be 8 to 24")
         chart.draw.Unfit.Unordered { series } => complain("series $series: times must rise from bar to bar")
         chart.draw.Unfit.NotANumber { series } => complain("series $series: a price is not a number")

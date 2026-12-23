@@ -152,7 +152,7 @@ function random(rnd) {
     const o = {...quiet, priceFormat}
     if (type === 'bar') Object.assign(o, {upColor: color(), downColor: color(), thinBars: rnd.chance(0.6), openVisible: rnd.chance(0.7)})
     if (type === 'candlestick') Object.assign(o, {upColor: color(), downColor: color(), borderVisible: rnd.chance(0.7), wickVisible: rnd.chance(0.9), borderUpColor: color(), borderDownColor: color(), wickUpColor: color(), wickDownColor: color()})
-    if (type === 'line') Object.assign(o, {color: color(), lineWidth: rnd.int(1, 4), lineType: rnd.pick([0, 0, 1])})
+    if (type === 'line') Object.assign(o, {color: color(), lineWidth: rnd.int(1, 4), lineType: rnd.pick([0, 0, 1]), lineStyle: rnd.chance(0.25) ? style() : 0})
     if (type === 'histogram') Object.assign(o, {color: color(), base: rnd.pick([0, data[0].close])})
     const s = {type, options: o, data: type === 'bar' || type === 'candlestick' ? data : values(data)}
     if (rnd.chance(0.3)) s.priceLines = Array.from({length: rnd.int(1, 3)}, () => ({price: rnd.pick(data).close, color: color(), lineWidth: rnd.int(1, 4), lineStyle: style(), axisLabelVisible: false}))

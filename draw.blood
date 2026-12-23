@@ -19,7 +19,7 @@ pub fn Painter.new(move regular: chart.font.Font, move bold: chart.font.Font) ->
 /// Why a chart can't be drawn.
 @derive(Eq)
 pub enum Unfit {
-    TooBig
+    Size
     FontSize
     Unordered { series: u64 }      // its times must rise from bar to bar
     NotANumber { series: u64 }
@@ -27,9 +27,12 @@ pub enum Unfit {
 
 const TICK: f64 = 5.0
 const BORDER: f64 = 1.0
+const MAX_ROUNDS: u32 = 8
 
 /// Where everything is, for one size and view.
 pub struct Layout {
+    pub width: u32        // the library cuts odd sizes down to even ones and leaves the last row or column blank
+    pub height: u32
     pub time: chart.scale.TimeScale
     pub price: chart.scale.PriceScale
     pub axis: u32         // the price scale's width
@@ -41,12 +44,12 @@ pub struct Layout {
 }
 
 /// The pane's own size.
-pub fn Layout.pane(l: Layout, c: chart.Chart) -> chart.canvas.Area {
-    chart.canvas.Area { x: 0, y: 0, w: std.num.max(c.width.to_i64() - l.axis.to_i64(), 0).to_i32(), h: l.price.height.to_i32() }
+pub fn Layout.pane(l: Layout) -> chart.canvas.Area {
+    chart.canvas.Area { x: 0, y: 0, w: std.num.max(l.width.to_i64() - l.axis.to_i64(), 0).to_i32(), h: l.price.height.to_i32() }
 }
 
 priv fn check(c: chart.Chart) fails { Unfit } {
-    if c.width == 0 || c.height == 0 || c.width > chart.canvas.MAX_SIDE || c.height > chart.canvas.MAX_SIDE { fail .TooBig }
+    if c.width < 2 || c.height < 2 || c.width > chart.canvas.MAX_SIDE || c.height > chart.canvas.MAX_SIDE { fail .Size }
     let size = c.options.font_size
     if size < chart.font.MIN_SIZE || size > chart.font.MAX_SIZE { fail .FontSize }
     for i in 0..c.series.len() {
@@ -251,25 +254,27 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
     let foot: u32 = if t.visible {
         even_up(std.f64.max((BORDER + TICK + size + size / 4.0 * 2.0 + size / 3.0).ceil(), t.minimum_height))
     } else { 0 }
-    let height = std.f64.max(c.height.to_f64() - foot.to_f64(), 2.0)
+    let w = c.width - c.width % 2
+    let h = c.height - c.height % 2
+    let height = std.f64.max(h.to_f64() - foot.to_f64(), 2.0)
     let (times, at) = merge(c)
     let count = times.len()
     let l = Layout {
+        width: w, height: h
         time: chart.scale.TimeScale { width: 0.0, spacing: t.bar_spacing, offset: t.right_offset, count, base: count.to_i64() - 1 }
         price: chart.scale.PriceScale { height, mode: o.price_scale.mode, inverted: o.price_scale.inverted }
         axis: 0, foot, marks: [], labels: [], times, at
     }
-    // The library draws an empty chart first, then the bars as they come, then the view, and lets the scale grow once more.
-    for round in 0..3 {
-        if o.price_scale.visible {
-            let axis = l.axis_width(c, mut p.regular)
-            if round == 2 && axis <= l.axis { break }
-            l.axis = axis
-        } else if round == 2 {
-            break
-        }
-        l.time.resize(std.f64.max(c.width.to_f64() - l.axis.to_f64(), 0.0), t)
-        if round == 1 { l.place_view(c) }
+    // The library loads the bars before the price scale has any width. It makes room for the scale once, sets the view, and
+    // from then on only widens the scale when new labels need it, without setting the view again.
+    l.time.resize(w.to_f64(), t)
+    l.settle(c)
+    for round in 0..MAX_ROUNDS {
+        let axis: u32 = if o.price_scale.visible && c.series.len() > 0 { l.axis_width(c, mut p.regular) } else { 0 }
+        if round > 0 && axis <= l.axis { break }
+        l.axis = axis
+        l.time.resize(std.f64.max(w.to_f64() - axis.to_f64(), 0.0), t)
+        if round == 0 { l.place_view(c) }
         l.settle(c)
     }
     l
@@ -280,21 +285,22 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
     let l = p.layout(c)?
     let out = chart.canvas.Canvas.new(c.width, c.height)
     let o = c.options
-    out.rect(0, 0, c.width.to_i64(), c.height.to_i64(), o.background.premultiplied())
+    out.enter(chart.canvas.Area { x: 0, y: 0, w: l.width.to_i32(), h: l.height.to_i32() })
     let whole = out.area
-    let pane = l.pane(c)
+    out.rect(0, 0, l.width.to_i64(), l.height.to_i64(), o.background.premultiplied())
+    let pane = l.pane()
     let marks = l.time_marks(o)
     out.enter(clipped(pane, whole))
     draw_grid(mut out, l, marks, o)
     for i in 0..c.series.len() { p.draw_series(mut out, c, l, i) }
-    if o.price_scale.visible {
+    if l.axis > 0 {
         out.enter(clipped(chart.canvas.Area { x: pane.w, y: 0, w: l.axis.to_i32(), h: pane.h }, whole))
         p.draw_prices(mut out, l, o)
     }
     if t_visible(o) {
         out.enter(clipped(chart.canvas.Area { x: 0, y: pane.h, w: pane.w, h: l.foot.to_i32() }, whole))
         p.draw_times(mut out, l, marks, o)
-        if o.price_scale.visible && o.time_scale.border_visible && o.price_scale.border_visible {
+        if l.axis > 0 && o.time_scale.border_visible {
             out.enter(clipped(chart.canvas.Area { x: pane.w, y: pane.h, w: l.axis.to_i32(), h: l.foot.to_i32() }, whole))
             out.rect(0, 0, 1, 1, o.time_scale.border_color.premultiplied())
         }

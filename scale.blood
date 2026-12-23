@@ -203,8 +203,7 @@ pub fn time_label(time: i64, kind: u32, o: chart.TimeScaleOptions) -> str {
         out.push_i64(day)
     } else {
         let s = time - floor_div(time, 86400) * 86400
-        // Chrome writes midnight as 24 in its American 24-hour clock.
-        push_two(mut out, if s < 3600 { 24 } else { s / 3600 })
+        push_two(mut out, s / 3600)
         out.push(":")
         push_two(mut out, s / 60 % 60)
         if kind <= 10 && o.seconds_visible {

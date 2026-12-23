@@ -37,9 +37,12 @@ async function draw(doc) {
       if (s.autoscale === false) o.autoscaleInfoProvider = () => null
       const series = chart.addSeries(types[s.type], o)
       series.setData(s.data)
-      for (const l of s.priceLines ?? []) series.createPriceLine(l)
-      if (s.markers) L.createSeriesMarkers(series, s.markers, s.markersOptions ?? {})
       return series
+    })
+    // Markers come last: the library keeps the bar numbers it finds when they are added, and later series would shift them.
+    doc.series.forEach((s, i) => {
+      for (const l of s.priceLines ?? []) made[i].createPriceLine(l)
+      if (s.markers) L.createSeriesMarkers(made[i], s.markers, s.markersOptions ?? {})
     })
     if (doc.visible) chart.timeScale().setVisibleLogicalRange(doc.visible)
     if (doc.fit) chart.timeScale().fitContent()

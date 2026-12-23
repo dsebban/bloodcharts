@@ -224,6 +224,15 @@ pub fn Canvas.cover_run(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover:
     run(mut c.px, at, n.to_u64(), if cover == 255 { over } else { scaled(over, cover.to_u32() + 1) })
 }
 
+/// One pixel under some coverage. The caller has clipped it to the area.
+@inline
+pub fn Canvas.cover_one(mut c: Canvas, x: i32, y: i32, over: u32, cover: u8) {
+    if cover == 0 { return }
+    let at = c.at(x, y)
+    let was = std.bytes.load_u32_le(c.px, at)
+    std.bytes.store_u32_le_slice(mut c.px, at, blend(was, scaled(over, cover.to_u32() + 1)))
+}
+
 /// Two pixels side by side, or one above the other when `down`.
 pub fn Canvas.cover_pair(mut c: Canvas, x: i32, y: i32, down: bool, over: u32, first: u8, second: u8) {
     let at = c.at(x, y)

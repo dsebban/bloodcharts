@@ -49,14 +49,21 @@ priv fn capped(a: u32) -> u8 { std.num.min(a, 255).to_u8() }
 @inline
 priv fn Pen.cell(p: Pen, x: i64, y: i64) -> u64 { ((y - p.top) * p.w + x - p.left).to_u64() }
 
+@inline(always)
 priv fn Pen.flush(mut p: Pen, mut c: chart.canvas.Canvas) {
     if p.from < p.to {
         let y = p.y.to_i32()
         let x = p.from
         while x < p.to {
             let a = p.cover[x.to_u64()]
-            let end = x + same_from(p.cover, x.to_u64(), p.to.to_u64(), a).to_i64()
             let shown: u8 = if a > 247 { 255 } else if a < 8 { 0 } else { a }
+            // Along a slope most pixels differ from the next.
+            if x + 1 == p.to || p.cover[x.to_u64() + 1] != a {
+                c.cover_one((p.left + x).to_i32(), y, p.over, shown)
+                x += 1
+                continue
+            }
+            let end = x + same_from(p.cover, x.to_u64(), p.to.to_u64(), a).to_i64()
             if shown != 0 { c.cover_run((p.left + x).to_i32(), y, (end - x).to_i32(), p.over, shown) }
             x = end
         }
@@ -126,6 +133,7 @@ priv fn Pen.add(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, n: i64, 
 }
 
 /// Coverage that is already the pixel's whole share. It replaces what a mask holds, and blends at once otherwise.
+@inline(always)
 priv fn Pen.column(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, h: i64, a: u32) {
     if a == 0 { return }
     if p.masked {
@@ -134,7 +142,7 @@ priv fn Pen.column(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, h: i6
         }
     } else if x >= p.left && x < p.left + p.w {
         for row in y..y + h {
-            c.cover_run(x.to_i32(), row.to_i32(), 1, p.over, a.to_u8())
+            c.cover_one(x.to_i32(), row.to_i32(), p.over, a.to_u8())
         }
     }
 }
@@ -159,6 +167,7 @@ priv struct Row {
     direct: bool  // nothing else can touch these pixels, so they need no gathering
 }
 
+@inline(always)
 priv fn Pen.one(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32) {
     if r.direct {
         if p.masked {
@@ -167,21 +176,40 @@ priv fn Pen.one(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32) 
             p.column(mut c, x, r.y, 1, a)
         }
     } else {
-        p.share(mut c, r.y, x, a * r.full >> 8)
+        p.share(r.y, x, a * r.full >> 8)
     }
 }
 
+/// Get a row ready to gather coverage from one pixel up to another. `share` relies on it when there is no mask.
+@inline(always)
+priv fn Pen.ready(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, x: i64, end: i64) {
+    let from = std.num.max(x - p.left, 0)
+    let to = std.num.min(end - p.left, p.w)
+    if from >= to { return }
+    if y != p.y {
+        p.flush(mut c)
+        p.y = y
+    }
+    p.from = std.num.min(p.from, from)
+    p.to = std.num.max(p.to, to)
+}
+
 /// Add to one pixel. A mask caps every sum at 255.
-@inline
-priv fn Pen.share(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, x: i64, a: u32) {
+@inline(always)
+priv fn Pen.share(mut p: Pen, y: i64, x: i64, a: u32) {
     if p.masked {
         let i = p.cell(x, y)
         p.cover[i] = capped(p.cover[i].to_u32() + a)
     } else {
-        p.add(mut c, x, y, 1, a)
+        let at = x - p.left
+        if at < 0 || at >= p.w { return }
+        let i = at.to_u64()
+        let sum = p.cover[i].to_u32() + a
+        p.cover[i] = if p.sum { capped(sum) } else { whole(sum) }
     }
 }
 
+@inline(always)
 priv fn Pen.two(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32, b: u32) {
     if r.direct && !p.masked {
         if p.cut {
@@ -191,20 +219,17 @@ priv fn Pen.two(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32, 
             c.cover_pair(x.to_i32(), r.y.to_i32(), false, p.over, a.to_u8(), b.to_u8())
         }
     } else {
-        p.share(mut c, r.y, x, a)
-        p.share(mut c, r.y, x + 1, b)
+        p.share(r.y, x, a)
+        p.share(r.y, x + 1, b)
     }
 }
 
+@inline(always)
 priv fn Pen.inside(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, n: i64) {
-    if p.masked {
-        for i in x..x + n {
-            p.share(mut c, r.y, i, r.full)
-        }
-    } else if r.direct {
+    if r.direct && !p.masked {
         p.solid(mut c, x, r.y, n, 1)
     } else {
-        p.add(mut c, x, r.y, n, r.full)
+        for i in x..x + n { p.share(r.y, i, r.full) }
     }
 }
 
@@ -328,7 +353,7 @@ priv fn Pen.slab_in(
     for i in 0..n {
         let at = x + i.to_i64()
         if p.masked || !r.direct {
-            p.share(mut c, r.y, at, alphas[i].to_u32())
+            p.share(r.y, at, alphas[i].to_u32())
         } else {
             p.column(mut c, at, r.y, 1, alphas[i].to_u32())
         }
@@ -336,6 +361,7 @@ priv fn Pen.slab_in(
 }
 
 /// The part of a row between a left edge (ul above, ll below) and a right one (ur, lr).
+@inline(always)
 priv fn Pen.row(
     mut p: Pen, mut c: chart.canvas.Canvas, r: Row, ul0: i64, ur0: i64, ll0: i64, lr0: i64, ldy: i64, rdy: i64
 ) {
@@ -352,6 +378,7 @@ priv fn Pen.row(
     if ul == ur && ll == lr { return }
     if ul > ll { std.mem.swap(mut ul, mut ll) }
     if ur > lr { std.mem.swap(mut ur, mut lr) }
+    if !p.masked && !r.direct { p.ready(mut c, r.y, ul >> 16, chart.edge.ceil(lr)) }
     let one = chart.edge.ONE
     let a = chart.edge.ceil(ll) << 16
     let b = ur >> 16 << 16
@@ -766,7 +793,7 @@ priv fn Pen.build(mut p: Pen, path: chart.path.Path, clip: Clip) {
 /// Put the edges in the order the page meets them, and link them.
 priv fn Pen.sort(mut p: Pen) {
     p.order.clear()
-    for i in 2..p.pool.len() { p.order.push(Key { y: p.pool[i].upper_y, x: p.pool[i].x, dx: p.pool[i].dx, at: i }) }
+    for i in 2..p.pool.len() { p.order.push(Key { place: (p.pool[i].upper_y << 32) + p.pool[i].x, dx: p.pool[i].dx, at: i }) }
     sort_edges(mut p.order)
     let was = chart.edge.HEAD
     for k in p.order {
@@ -782,8 +809,7 @@ priv fn Pen.sort(mut p: Pen) {
 /// What decides an edge's place, small enough to move about while sorting.
 @derive(Copy)
 priv struct Key {
-    y: i64
-    x: i64
+    place: i64  // the height it starts at, then how far across; both fit in 32 bits
     dx: i64
     at: u64  // the edge's place in the pool
 }
@@ -791,7 +817,7 @@ priv struct Key {
 /// Skia's order for edges: by height, then sideways, then slope.
 @inline
 priv fn earlier(e: Key, f: Key) -> bool {
-    if e.y != f.y { e.y < f.y } else if e.x != f.x { e.x < f.x } else { e.dx < f.dx }
+    if e.place != f.place { e.place < f.place } else { e.dx < f.dx }
 }
 
 /// Skia's introsort, step for step. Edges that compare equal must end in the order Skia leaves them in, because that
@@ -1128,37 +1154,40 @@ priv fn Pen.walk(mut p: Pen, mut c: chart.canvas.Canvas, start: i64, stop: i64, 
             shift = 1
         }
         let full = fixed_alpha(next - y)
-        while p.pool[cur].upper_y <= y {
+        loop {
+            let e = p.pool[cur]
+            if e.upper_y > y { break }
             let was_in = winding != 0
-            winding += p.pool[cur].winding
+            winding += e.winding
+            let x = chart.edge.clip32(e.x + (e.dx >> shift))
+            p.pool[cur].y = next
+            p.pool[cur].x = x
             if was_in && winding == 0 {
-                let right = std.num.min(hi, p.pool[cur].x)
-                p.pool[cur].go_part(next, shift)
-                let next_left = std.num.max(lo, p.pool[left_edge].x)
-                let next_right = std.num.min(hi, p.pool[cur].x)
-                let direct = full == 255 && !(prev_right > left >> 16 || prev_right > p.pool[left_edge].x >> 16)
-                    && !p.close_by(cur, p.pool[cur].next, next)
+                let right = std.num.min(hi, e.x)
+                let from = p.pool[left_edge].x
+                let direct = full == 255 && !(prev_right > left >> 16 || prev_right > from >> 16) && !p.close_by(cur, e.next, next)
                 let row = Row { y: y >> 16, full, direct }
-                p.row(mut c, row, left, right, next_left, next_right, left_dy, p.pool[cur].dy)
-                prev_right = chart.edge.ceil(std.num.max(right, p.pool[cur].x))
-            } else {
-                if !was_in && winding != 0 {
-                    left = std.num.max(p.pool[cur].x, lo)
-                    left_dy = p.pool[cur].dy
-                    left_edge = cur
+                p.row(mut c, row, left, right, std.num.max(lo, from), std.num.min(hi, x), left_dy, e.dy)
+                prev_right = chart.edge.ceil(std.num.max(right, x))
+            } else if !was_in && winding != 0 {
+                left = std.num.max(e.x, lo)
+                left_dy = e.dy
+                left_edge = cur
+            }
+            let after = e.next
+            let lower = e.lower_y
+            if lower <= next && e.left > 0 {
+                while p.pool[cur].lower_y <= next && p.pool[cur].left > 0 {
+                    p.pool[cur].keep()
+                    if !p.pool[cur].advance() { break }
                 }
-                p.pool[cur].go_part(next, shift)
+                lower = p.pool[cur].lower_y
+                x = p.pool[cur].x
             }
-            let after = p.pool[cur].next
-            while p.pool[cur].lower_y <= next && p.pool[cur].left > 0 {
-                p.pool[cur].keep()
-                if !p.pool[cur].advance() { break }
-            }
-            if p.pool[cur].lower_y <= next {
+            if lower <= next {
                 p.unlink(cur)
             } else {
-                soon = sooner(p.pool[cur].lower_y, next, soon)
-                let x = p.pool[cur].x
+                soon = sooner(lower, next, soon)
                 if x < prev_x {
                     let place = p.back_to(p.pool[cur].prev, x)
                     if p.pool[place].next != cur {

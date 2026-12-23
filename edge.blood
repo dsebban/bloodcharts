@@ -209,12 +209,6 @@ pub fn Edge.go(mut e: Edge, y: i64) {
     }
 }
 
-@inline
-pub fn Edge.go_part(mut e: Edge, y: i64, shift: i64) {
-    e.y = y
-    e.x = clip32(e.x + (e.dx >> shift))
-}
-
 /// Whether the edge leaves enough room, and turns little enough, for a whole-pixel row to run on into the next piece.
 pub fn Edge.smooth(e: Edge, next: Edge) -> bool {
     if e.left > 0 {

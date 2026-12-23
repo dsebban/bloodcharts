@@ -1,0 +1,386 @@
+/// Writes charts as PNG files. A chart is mostly pixels equal to the one above, so this looks for repeats only where
+/// something changes, where a general compressor looks everywhere.
+namespace chart.png
+
+const LITERALS: u64 = 286
+const DISTANCES: u64 = 30
+const END: u64 = 256
+const PIXEL: u64 = 3           // bytes a pixel takes in the file
+const LONGEST: u64 = 258       // the longest match DEFLATE has, 86 pixels
+const REACH: u64 = 32768       // how far back a match may start
+const SLOTS: u64 = 4096
+const UP: u32 = 2              // PNG's filter that keeps each row as its difference from the row above
+const MATCH: u32 = 1 << 31
+const NOTHING: u32 = 0xffff_ffff
+
+/// Work space, kept from one picture to the next.
+pub struct Encoder {
+    tokens: Vec<u32>   // a byte, or MATCH | length << 16 | distance - 1
+    places: Vec<u32>   // where a pair of changes was last seen, y << 16 | x
+    literals: [u32; 286]
+    distances: [u32; 30]
+    a: u64             // the two halves of zlib's checksum
+    b: u64
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { tokens: [], places: Vec.filled(SLOTS, NOTHING), literals: [0; 286], distances: [0; 30], a: 1, b: 0 }
+}
+
+/// The picture as a PNG file, or `.None` when it isn't opaque or is wider or taller than 65535. Alpha isn't stored.
+pub fn Encoder.encode(mut e: Encoder, c: chart.canvas.Canvas) -> Option<Vec<u8>> {
+    if c.w > 65535 || c.h > 65535 || !opaque(c.px) { return .None }
+    e.tokens.clear()
+    for p in mut e.places { p = NOTHING }
+    e.literals = [0; 286]
+    e.distances = [0; 30]
+    e.a = 1
+    e.b = 0
+    e.scan(c.px, c.w.to_u64(), c.h.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(e.tokens.len() * 2 + 512)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = [0u8; 13]
+    std.bytes.store_u32_le_slice(mut head, 0, c.w.swap_bytes())
+    std.bytes.store_u32_le_slice(mut head, 4, c.h.swap_bytes())
+    head[8] = 8
+    head[9] = 2  // red, green and blue
+    let at = begin(mut out, b"IHDR")
+    out.push_bytes(head)
+    finish(mut out, at)
+    at = begin(mut out, b"IDAT")
+    out.push(0x78)
+    out.push(0x01)
+    e.pack(mut out)
+    push_u32(mut out, (e.b << 16 | e.a).to_u32())
+    finish(mut out, at)
+    at = begin(mut out, b"IEND")
+    finish(mut out, at)
+    .Some(out)
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16 & 255).to_u8())
+    out.push((v >> 8 & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+/// Start a chunk; `finish` fills in its length and checksum.
+priv fn begin(mut out: Vec<u8>, name: [u8; 4]) -> u64 {
+    let at = out.len()
+    push_u32(mut out, 0)
+    out.push_bytes(name)
+    at
+}
+
+priv fn finish(mut out: Vec<u8>, at: u64) {
+    let n = (out.len() - at - 8).to_u32()
+    std.bytes.store_u32_le_slice(mut out, at, n.swap_bytes())
+    push_u32(mut out, std.hash.crc32(out.view_of()[at + 4..out.len()]))
+}
+
+priv fn opaque(px: [u8]) -> bool {
+    let all = std.simd.u8x32.splat(255)
+    let i: u64 = 0
+    while i + 32 <= px.len() {
+        all = all & std.simd.u8x32.load(px, i)
+        i += 32
+    }
+    let least: u8 = 255
+    while i < px.len() {
+        least &= px[i + 3]
+        i += 4
+    }
+    least == 255 && (all == std.simd.u8x32.splat(255)).bitmask() & 0x8888_8888 == 0x8888_8888
+}
+
+// ---- finding repeats ----
+
+/// Colour minus the colour above, channel by channel, without alpha.
+@inline
+priv fn change(px: [u8], at: u64, row: u64) -> u32 {
+    let now = std.bytes.load_u32_le(px, at)
+    let above: u32 = if at >= row { std.bytes.load_u32_le(px, at - row) } else { 0 }
+    let odd = (now & 0x00ff_00ff | 0x0100_0100).wrapping_sub(above & 0x00ff_00ff) & 0x00ff_00ff
+    let even = (now & 0x0000_ff00 | 0x0001_0000).wrapping_sub(above & 0x0000_ff00) & 0x0000_ff00
+    odd | even
+}
+
+/// How many pixels from byte `at` on are the same as the ones above, up to `end`.
+@inline
+priv fn same_as_above(px: [u8], at: u64, end: u64, row: u64) -> u64 {
+    let i = at
+    while i + 32 <= end {
+        let same = (std.simd.u8x32.load(px, i) == std.simd.u8x32.load(px, i - row)).bitmask()
+        if same != 0xffff_ffff {
+            let bytes = (~same).trailing_zeros().to_u64()
+            return (i - at + bytes) / 4
+        }
+        i += 32
+    }
+    while i < end && std.bytes.load_u32_le(px, i) == std.bytes.load_u32_le(px, i - row) { i += 4 }
+    (i - at) / 4
+}
+
+priv fn Encoder.scan(mut e: Encoder, px: [u8], w: u64, h: u64) {
+    let row = w * 4
+    let stride = w * PIXEL + 1
+    for y in 0..h {
+        e.literal(UP)
+        e.a = (e.a + UP.to_u64()) % 65521
+        e.b = (e.b + e.a) % 65521
+        let start = y * row
+        let last = NOTHING  // the change before this one in the row
+        let x: u64 = 0
+        while x < w {
+            let run: u64 = 0
+            if last == 0 && y > 0 {
+                run = same_as_above(px, start + x * 4, start + row, row)
+            } else {
+                while x + run < w && change(px, start + (x + run) * 4, row) == last { run += 1 }
+            }
+            if run > 0 {
+                e.sum(last, run)
+                e.again(run * PIXEL, PIXEL)
+                x += run
+                continue
+            }
+            let d = change(px, start + x * 4, row)
+            let n: u64 = 0
+            if x + 1 < w {
+                let next = change(px, start + x * 4 + 4, row)
+                if d != 0 || next != 0 {
+                    let slot = (d.wrapping_mul(0x9e37_79b1) ^ next.wrapping_mul(0x85eb_ca77) >> 7) >> 20
+                    let seen = e.places[slot.to_u64()]
+                    e.places[slot.to_u64()] = (y << 16 | x).to_u32()
+                    if seen != NOTHING {
+                        let sy = (seen >> 16).to_u64()
+                        let sx = (seen & 0xffff).to_u64()
+                        let far = (y - sy) * stride + x * PIXEL - sx * PIXEL
+                        if far <= REACH {
+                            let most = std.num.min(w - std.num.max(x, sx), LONGEST / PIXEL)
+                            let from = sy * row + sx * 4
+                            while n < most && change(px, start + (x + n) * 4, row) == change(px, from + n * 4, row) { n += 1 }
+                            if n >= 2 {
+                                for k in 0..n {
+                                    last = change(px, start + (x + k) * 4, row)
+                                    e.sum(last, 1)
+                                }
+                                e.again(n * PIXEL, far)
+                                x += n
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            e.literal(d & 255)
+            e.literal(d >> 8 & 255)
+            e.literal(d >> 16)
+            e.sum(d, 1)
+            last = d
+            x += 1
+        }
+    }
+    e.literals[END] = 1
+}
+
+@inline
+priv fn Encoder.literal(mut e: Encoder, v: u32) {
+    e.tokens.push(v)
+    e.literals[v.to_u64()] += 1
+}
+
+/// Repeat `n` bytes from `far` back.
+priv fn Encoder.again(mut e: Encoder, n: u64, far: u64) {
+    let left = n
+    let (d, _, _) = distance_code(far - 1)
+    while left > 0 {
+        let take = std.num.min(left, LONGEST)
+        let (l, _, _) = length_code(take)
+        e.literals[l] += 1
+        e.distances[d] += 1
+        e.tokens.push(MATCH | (take << 16 | far - 1).to_u32())
+        left -= take
+    }
+}
+
+/// Add `n` pixels of the same change to the checksum at once.
+@inline
+priv fn Encoder.sum(mut e: Encoder, d: u32, n: u64) {
+    let p = (d & 255).to_u64()
+    let q = (d >> 8 & 255).to_u64()
+    let r = (d >> 16).to_u64()
+    let s = p + q + r
+    e.b = (e.b + 3 * n * e.a + 3 * s * (n * (n - 1) / 2) + n * (3 * p + 2 * q + r)) % 65521
+    e.a = (e.a + n * s) % 65521
+}
+
+/// DEFLATE's symbol for a length, how many extra bits follow it, and those bits.
+@inline
+priv fn length_code(n: u64) -> (u64, u64, u64) {
+    let v = n - 3
+    if n == LONGEST { return (285, 0, 0) }
+    if v < 8 { return (257 + v, 0, 0) }
+    let k = 63 - v.leading_zeros()
+    (257 + 4 * (k - 1) + (v >> k - 2 & 3), k - 2, v & (1 << k - 2) - 1)
+}
+
+/// The same for a distance, counted from 0.
+@inline
+priv fn distance_code(v: u64) -> (u64, u64, u64) {
+    if v < 4 { return (v, 0, 0) }
+    let k = 63 - v.leading_zeros()
+    (2 * k + (v >> k - 1 & 1), k - 1, v & (1 << k - 1) - 1)
+}
+
+// ---- writing bits ----
+
+priv struct Bits {
+    held: u64
+    n: u64
+}
+
+@inline
+priv fn Bits.put(mut b: Bits, mut out: Vec<u8>, v: u64, n: u64) {
+    b.held |= v << b.n
+    b.n += n
+    while b.n >= 8 {
+        out.push((b.held & 255).to_u8())
+        b.held >>= 8
+        b.n -= 8
+    }
+}
+
+/// Huffman code lengths for these counts, none longer than `most`.
+priv fn lengths(counts: [u32], most: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(counts.len(), 0u8)
+    let weights: Vec<u64> = [c.to_u64() for c in counts]
+    let used: Vec<u64> = [i for i in 0..counts.len() if counts[i] > 0]
+    if used.len() < 2 {
+        for i in used { out[i] = 1 }
+        return out
+    }
+    loop {
+        used.sort_by { a, b => if weights[a] != weights[b] { weights[a].cmp(weights[b]) } else { a.cmp(b) } }
+        // Merge the two lightest until one is left. Merged ones come out in order, so two queues do.
+        let n = used.len()
+        let heavy: Vec<u64> = [weights[i] for i in used]
+        let parent: Vec<u64> = Vec.filled(2 * n - 1, 0u64)
+        let leaf: u64 = 0
+        let node = n
+        for made in n..2 * n - 1 {
+            let total: u64 = 0
+            for _ in 0..2 {
+                let pick = if leaf < n && (node >= made || heavy[leaf] <= heavy[node]) { leaf } else { node }
+                if pick == leaf { leaf += 1 } else { node += 1 }
+                total += heavy[pick]
+                parent[pick] = made
+            }
+            heavy.push(total)
+        }
+        let depth: Vec<u32> = Vec.filled(2 * n - 1, 0u32)
+        let deepest: u32 = 0
+        let i = 2 * n - 2
+        while i > 0 {
+            i -= 1
+            depth[i] = depth[parent[i]] + 1
+            deepest = std.num.max(deepest, depth[i])
+        }
+        if deepest <= most {
+            for k in 0..n { out[used[k]] = depth[k].to_u8() }
+            return out
+        }
+        // Too deep: flatten the counts and try again.
+        for k in used { weights[k] = weights[k] / 2 + 1 }
+    }
+}
+
+/// The codes that go with these lengths, first bit lowest.
+priv fn codes(lens: [u8]) -> Vec<u32> {
+    let next: [u32; 17] = [0; 17]
+    let many: [u32; 17] = [0; 17]
+    for l in lens { if l > 0 { many[l.to_u64()] += 1 } }
+    let code: u32 = 0
+    for l in 1..17 {
+        code = code + many[l - 1] << 1
+        next[l] = code
+    }
+    let out: Vec<u32> = Vec.with_capacity(lens.len())
+    for l in lens {
+        let v: u32 = 0
+        if l > 0 {
+            let c = next[l.to_u64()]
+            next[l.to_u64()] += 1
+            for _ in 0..l {
+                v = v << 1 | c & 1
+                c >>= 1
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Everything as one DEFLATE block with its own codes.
+priv fn Encoder.pack(mut e: Encoder, mut out: Vec<u8>) {
+    if e.distances[2] == 0 { e.distances[2] = 1 }
+    let literals = lengths(e.literals, 15)
+    let distances = lengths(e.distances, 15)
+    let literal_codes = codes(literals)
+    let distance_codes = codes(distances)
+    let b = Bits { held: 0, n: 0 }
+    b.put(mut out, 0b101, 3)
+    // The code lengths themselves, with runs shortened: (symbol, extra bits, how many).
+    let all: Vec<u8> = []
+    all.push_bytes(literals)
+    all.push_bytes(distances)
+    let short: Vec<(u64, u64, u64)> = []
+    let counts: [u32; 19] = [0; 19]
+    let i: u64 = 0
+    while i < all.len() {
+        let v = all[i]
+        let n: u64 = 1
+        while i + n < all.len() && all[i + n] == v { n += 1 }
+        i += n
+        while n > 0 {
+            let (s, extra, bits, took): (u64, u64, u64, u64) = if v == 0 && n >= 11 {
+                let t = std.num.min(n, 138)
+                (18, t - 11, 7, t)
+            } else if v == 0 && n >= 3 {
+                (17, n - 3, 3, n)
+            } else {
+                (v.to_u64(), 0, 0, 1)
+            }
+            short.push((s, extra, bits))
+            counts[s] += 1
+            n -= took
+        }
+    }
+    let lens = lengths(counts, 7)
+    let short_codes = codes(lens)
+    b.put(mut out, LITERALS - 257, 5)
+    b.put(mut out, DISTANCES - 1, 5)
+    b.put(mut out, 15, 4)
+    for k in LENGTH_ORDER { b.put(mut out, lens[k.to_u64()].to_u64(), 3) }
+    for s in short {
+        b.put(mut out, short_codes[s.0].to_u64(), lens[s.0].to_u64())
+        b.put(mut out, s.1, s.2)
+    }
+    for t in e.tokens {
+        if t & MATCH == 0 {
+            b.put(mut out, literal_codes[t.to_u64()].to_u64(), literals[t.to_u64()].to_u64())
+        } else {
+            let (l, more, extra) = length_code((t >> 16 & 0x1ff).to_u64())
+            b.put(mut out, literal_codes[l].to_u64(), literals[l].to_u64())
+            b.put(mut out, extra, more)
+            let (d, wide, rest) = distance_code((t & 0xffff).to_u64())
+            b.put(mut out, distance_codes[d].to_u64(), distances[d].to_u64())
+            b.put(mut out, rest, wide)
+        }
+    }
+    b.put(mut out, literal_codes[END].to_u64(), literals[END].to_u64())
+    b.put(mut out, 0, 7)  // the last byte, filled up
+}

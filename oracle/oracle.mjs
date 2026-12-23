@@ -2,7 +2,7 @@
 //   node oracle/oracle.mjs OUT_DIR CASE.json...
 // Each case holds plain Lightweight Charts options; see cases/README.md for the few extra keys.
 import {spawn} from 'node:child_process'
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import {homedir, tmpdir} from 'node:os'
 import {basename, dirname, join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -60,11 +60,39 @@ async function draw(doc) {
   return {geometry, times}
 }
 
+// One Chrome at a time on this machine. The file names who has it, so a run that was killed outright can be cleaned up after.
+const turn = join(tmpdir(), 'bloodcharts-chrome.json')
+const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+
+async function takeTurn() {
+  for (;;) {
+    try { return writeFileSync(turn, JSON.stringify({owner: process.pid}), {flag: 'wx'}) } catch (e) { if (e.code !== 'EEXIST') throw e }
+    let held = {}
+    try { held = JSON.parse(readFileSync(turn, 'utf8')) } catch { /* being written, or just given back */ }
+    if (held.owner && !alive(held.owner)) {
+      const old = `${turn}.${process.pid}`
+      try { renameSync(turn, old) } catch { continue }
+      if (held.chrome && held.dir && existsSync(held.dir)) {
+        try { process.kill(-held.chrome, 'SIGKILL') } catch { /* already gone */ }
+        rmSync(held.dir, {recursive: true, force: true, maxRetries: 5})
+      }
+      rmSync(old, {force: true})
+      continue
+    }
+    await new Promise(r => setTimeout(r, 500))
+  }
+}
+
 export class Browser {
   static async open(flags = FLAGS) {
+    await takeTurn()
     const b = new Browser()
     b.dir = mkdtempSync(join(tmpdir(), 'oracle-'))
-    b.proc = spawn(chromePath, [...flags, '--remote-debugging-port=0', `--user-data-dir=${b.dir}`, 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']})
+    b.proc = spawn(chromePath, [...flags, '--remote-debugging-port=0', `--user-data-dir=${b.dir}`, 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe'], detached: true})
+    writeFileSync(turn, JSON.stringify({owner: process.pid, chrome: b.proc.pid, dir: b.dir}))
+    // Whatever ends this run, a mistake or a signal, ends its Chrome too.
+    process.on('exit', () => b.stop())
+    for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => process.exit(code))
     const url = await new Promise((ok, bad) => {
       let text = ''
       b.proc.stderr.on('data', d => { text += d; const m = /ws:\/\/\S+/.exec(text); if (m) ok(m[0]) })
@@ -101,7 +129,15 @@ export class Browser {
   }
   async closePage() { const t = this.target, s = this.session; this.session = undefined; await this.call('Target.closeTarget', {targetId: t}); void s }
   async shot() { return Buffer.from((await this.call('Page.captureScreenshot', {format: 'png'})).data, 'base64') }
-  close() { this.ws.close(); return new Promise(r => { this.proc.on('exit', () => { rmSync(this.dir, {recursive: true, force: true, maxRetries: 5}); r() }); this.proc.kill() }) }
+  /** Kills Chrome with all its helpers and lets the next run have its turn. */
+  stop() {
+    if (this.stopped) return
+    this.stopped = true
+    try { process.kill(-this.proc.pid, 'SIGKILL') } catch { /* already gone */ }
+    rmSync(this.dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 100})
+    rmSync(turn, {force: true})
+  }
+  close() { this.ws.close(); this.stop() }
 }
 
 export function load(path) {

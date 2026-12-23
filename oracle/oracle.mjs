@@ -156,8 +156,37 @@ export class Browser {
   close() { this.ws.close(); this.stop() }
 }
 
+/** Swaps marks for what Lightweight Charts has of its own, so that Chrome can judge them too. Refuses the rest. */
+function native(doc) {
+  const [first] = doc.series, at = t => first.data.findIndex(d => d.time === t)
+  const price = s => s.price ?? first.data[at(s.time)][s.level]
+  const lines = []
+  for (const m of doc.marks) {
+    const only = (...keys) => { for (const k in m) if (!['kind', 'id', ...keys].includes(k)) throw new Error(`Lightweight Charts has no ${m.kind} with ${k}`) }
+    if (m.kind === 'box') {
+      only('from', 'to', 'low', 'high', 'fill')
+      ;(first.boxes ??= []).push({from: m.from, to: m.to, low: m.low, high: m.high, color: m.fill})
+    } else if (m.kind === 'paint') {
+      only('from', 'to', 'color')
+      for (let i = at(m.from); i <= at(m.to); i++) first.data[i].color = m.color
+    } else if (m.kind === 'line') {
+      only('from', 'to', 'stroke')
+      // There, another series measures from its own first price.
+      if (doc.options?.rightPriceScale?.mode >= 2) throw new Error('Lightweight Charts has no line on the first series\' percentages')
+      if (m.from.shift || m.to.shift) throw new Error('Lightweight Charts has no line that ends between bars')
+      lines.push({type: 'line', autoscale: false, options: {color: m.stroke.color, lineWidth: m.stroke.width ?? 1, lineStyle: ['solid', 'dotted', 'dashed', 'largeDashed', 'sparseDotted'].indexOf(m.stroke.style ?? 'solid'),
+        priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false}, data: [m.from, m.to].map(s => ({time: s.time, value: price(s)}))})
+    } else if (m.kind === 'tag') {
+      only('price', 'color', 'ink')
+      ;(first.priceLines ??= []).push({price: m.price, color: m.color, lineVisible: false, axisLabelVisible: true, axisLabelTextColor: m.ink ?? ''})
+    } else throw new Error(`Lightweight Charts has no ${m.kind}`)
+  }
+  doc.series.push(...lines)
+}
+
 export function load(path) {
   const doc = JSON.parse(readFileSync(path, 'utf8'))
+  if (doc.marks) native(doc)
   const root = resolve(here, '..')
   const font = doc.font ?? {regular: 'fonts/Roboto-Regular.ttf', bold: 'fonts/Roboto-Bold.ttf'}
   doc.fonts = [['400', font.regular], ['700', font.bold]].map(([weight, p]) => ({weight, data: readFileSync(resolve(root, p)).toString('base64')}))

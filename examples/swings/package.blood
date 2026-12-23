@@ -1,0 +1,8 @@
+/// An example of a package that adds its own marks to a chart: the highs and lows a price turned at.
+Package {
+    name: "swings"
+    version: "0.1.0"
+    entry: "swings.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "chart", source: .Path { path: "../.." } }]
+}

@@ -1,0 +1,121 @@
+/// What came of each chart, told in words or in JSON. .agents/skills/drawing-charts/reference/command.md describes the JSON.
+namespace chart_cli
+
+priv struct Trouble {
+    code: str
+    at: str = ""  // the place in the JSON, or the file
+    id: str = ""  // the mark's
+    why: str
+}
+
+priv struct Row {
+    id: str
+    kind: str
+    placed: chart.mark.Placed
+}
+
+priv struct Compared {
+    differ: u64
+    total: u64
+    largest: u64
+}
+
+priv struct Report {
+    source: str
+    name: str = ""
+    picture: str = ""
+    width: u32 = 0
+    height: u32 = 0
+    notes: Vec<str> = []
+    marks: Vec<Row> = []
+    compared: Option<Compared> = .None
+    trouble: Option<Trouble> = .None
+}
+
+/// Print every report in the charts' order. 0 when all is well, 1 when a picture differs from the one it was compared with, 2 when
+/// a chart couldn't be drawn.
+priv fn tell(ask: Ask, move reports: Vec<Vec<Report>>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let worst: u8 = 0
+    let written: Set<str> = Set.new()
+    let out = std.bytes.Bytes.new()
+    for some in mut reports {
+        for r in mut some {
+            if r.trouble.is_none() {
+                if written.contains(r.name) {
+                    r.trouble = .Some(Trouble { code: "name", at: "name", why: "another chart in this call is called ${r.name} too, so one picture replaced the other" })
+                }
+                written.insert(r.name.clone())
+            }
+            if r.trouble.is_some() { worst = 2 }
+            if r.compared is .Some(c) && c.differ > 0 { worst = std.num.max(worst, 1) }
+            if ask.json { r.json(mut out) } else { r.words(mut out) }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    worst
+}
+
+priv fn Report.words(r: Report, mut out: std.bytes.Bytes) needs { std.sys.Stdio } {
+    for n in r.notes { out.push_str("${r.name}: $n\n") }
+    if r.compared is .Some(c) { out.push_str("${r.name}: ${c.differ} of ${c.total} pixels differ, the largest by ${c.largest}\n") }
+    if r.trouble is .Some(t) {
+        let at = if t.at.len() > 0 && t.at != r.source { ": ${t.at}" } else { "" }
+        let id = if t.id.len() > 0 { " ${t.id}" } else { "" }
+        std.sys.Stdio.eprintln("${r.source}$at$id: ${t.why}")
+    }
+}
+
+priv fn Report.json(r: Report, mut out: std.bytes.Bytes) {
+    out.push_str("{\"source\":")
+    std.json.push_str(mut out, r.source)
+    if r.name.len() > 0 { text(mut out, "name", r.name) }
+    out.push_str(",\"ok\":${r.trouble.is_none()}")
+    if r.trouble is .Some(t) {
+        out.push_str(",\"error\":{\"code\":")
+        std.json.push_str(mut out, t.code)
+        if t.at.len() > 0 { text(mut out, "at", t.at) }
+        if t.id.len() > 0 { text(mut out, "id", t.id) }
+        text(mut out, "why", t.why)
+        out.push_str("}}\n")
+        return
+    }
+    if r.picture.len() > 0 { text(mut out, "picture", r.picture) }
+    out.push_str(",\"width\":${r.width},\"height\":${r.height}")
+    if r.compared is .Some(c) { out.push_str(",\"compared\":{\"differ\":${c.differ},\"of\":${c.total},\"largest\":${c.largest}}") }
+    if r.notes.len() > 0 {
+        out.push_str(",\"notes\":[")
+        for i in 0..r.notes.len() {
+            if i > 0 { out.push_str(",") }
+            std.json.push_str(mut out, r.notes[i])
+        }
+        out.push_str("]")
+    }
+    out.push_str(",\"marks\":[")
+    for i in 0..r.marks.len() {
+        let m: view Row = r.marks[i]
+        let p = m.placed
+        out.push_str(if i > 0 { ",{\"mark\":$i" } else { "{\"mark\":$i" })
+        if m.id.len() > 0 { text(mut out, "id", m.id) }
+        text(mut out, "kind", m.kind)
+        match p.state {
+            .Drawn => text(mut out, "state", "drawn")
+            .Moved => text(mut out, "state", "moved")
+            .Crowded => text(mut out, "state", "crowded")
+            .Hidden => text(mut out, "state", "hidden")
+            .Merged(j) => {
+                text(mut out, "state", "merged")
+                out.push_str(",\"into\":{\"mark\":$j")
+                if r.marks[j].id.len() > 0 { text(mut out, "id", r.marks[j].id) }
+                out.push_str("}")
+            }
+        }
+        if p.state != .Hidden { out.push_str(",\"left\":${p.left},\"top\":${p.top},\"right\":${p.right},\"bottom\":${p.bottom}") }
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+}
+
+priv fn text(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str(mut out, value)
+}

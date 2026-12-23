@@ -1,0 +1,96 @@
+/// Reads the marks laid over a chart, the types of chart.mark, from JSON. .agents/skills/drawing-charts/reference/marks.md describes the format.
+namespace chart.read
+
+const DASH_NAMES: [(str, chart.LineStyle); 5] = [("solid", .Solid), ("dotted", .Dotted), ("dashed", .Dashed),
+    ("largeDashed", .LargeDashed), ("sparseDotted", .SparseDotted)]
+const LAYERS: [(str, chart.mark.Layer); 4] = [("back", .Back), ("under", .Under), ("over", .Over), ("top", .Top)]
+const EXTENDS: [(str, chart.mark.Extend); 4] = [("no", .No), ("left", .Left), ("right", .Right), ("both", .Both)]
+const SIDES: [(str, chart.mark.Side); 5] = [("above", .Above), ("below", .Below), ("left", .Left), ("right", .Right), ("centre", .Centre)]
+const AVOIDS: [(str, chart.mark.Avoid); 3] = [("nothing", .Nothing), ("words", .Words), ("bars", .Bars)]
+const BORDERS: [(str, chart.mark.Sides); 2] = [("all", .All), ("topAndBottom", .TopAndBottom)]
+const LEVELS: [(str, chart.mark.Level); 4] = [("high", .High), ("low", .Low), ("open", .Open), ("close", .Close)]
+const MARK_KINDS: [(str, u8); 6] = [("box", 0), ("line", 1), ("label", 2), ("symbol", 3), ("paint", 4), ("tag", 5)]
+
+/// A choice by name that may be left out.
+priv fn one_of<T: std.Copy>(v: std.json.Value, key: str, from: [(str, T)], usual: T) -> T fails { Wrong } {
+    if v.get_view(key).is_none() { return usual }
+    named(v, key, from)?
+}
+
+priv fn must_number(v: std.json.Value, key: str) -> f64 fails { Wrong } {
+    if v.get_view(key).is_none() { fail wrong(key, "is missing") }
+    number(v, key, 0.0)?
+}
+
+priv fn must_color(v: std.json.Value, key: str) -> chart.canvas.Color fails { Wrong } {
+    own_color(v, key)? ?? fail wrong(key, "is missing")
+}
+
+priv fn stroke(v: std.json.Value) -> chart.mark.Stroke fails { Wrong } {
+    only(v, ["color", "width", "style"])?
+    chart.mark.Stroke { color: must_color(v, "color")?, width: line_width(v, "width", 1)?, dash: one_of(v, "style", DASH_NAMES, .Solid)? }
+}
+
+priv fn spot(v: std.json.Value) -> chart.mark.Spot fails { Wrong } {
+    only(v, ["time", "price", "level", "shift"])?
+    let priced = v.get_view("price").is_some()
+    if priced == v.get_view("level").is_some() { fail wrong("", "needs either a price or a level: high, low, open or close") }
+    chart.mark.Spot {
+        time: time(v, "time")?, level: if priced { .At(must_number(v, "price")?) } else { named(v, "level", LEVELS)? }
+        shift: number(v, "shift", 0.0)?
+    }
+}
+
+priv fn spot_in(v: std.json.Value, key: str) -> chart.mark.Spot fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { fail wrong(key, "is missing") }
+    try { spot(x)? } catch { w => fail w.within(key) }
+}
+
+priv fn stroke_in(v: std.json.Value, key: str) -> Option<chart.mark.Stroke> fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    .Some(try { stroke(x)? } catch { w => fail w.within(key) })
+}
+
+priv fn mark(v: std.json.Value) -> chart.mark.Mark fails { Wrong } {
+    if !(v is .Object { .. }) { fail wrong("", "must be an object") }
+    let kind = named(v, "kind", MARK_KINDS)?
+    let id = text(v, "id")? ?? ""
+    let fit = yes(v, "fit", false)?
+    if kind == 0 {
+        only(v, ["kind", "id", "from", "to", "low", "high", "fill", "border", "sides", "extend", "layer", "borderLayer", "fit"])?
+        .Box(chart.mark.Box {
+            from: time(v, "from")?, to: time(v, "to")?, low: must_number(v, "low")?, high: must_number(v, "high")?
+            fill: own_color(v, "fill")?, border: stroke_in(v, "border")?, sides: one_of(v, "sides", BORDERS, .All)?
+            extend: one_of(v, "extend", EXTENDS, .No)?, layer: one_of(v, "layer", LAYERS, .Back)?
+            border_layer: one_of(v, "borderLayer", LAYERS, .Over)?, fit, id
+        })
+    } else if kind == 1 {
+        only(v, ["kind", "id", "from", "to", "stroke", "extend", "layer", "fit"])?
+        .Line(chart.mark.Line {
+            from: spot_in(v, "from")?, to: spot_in(v, "to")?, stroke: stroke_in(v, "stroke")? ?? fail wrong("stroke", "is missing")
+            extend: one_of(v, "extend", EXTENDS, .No)?, layer: one_of(v, "layer", LAYERS, .Over)?, fit, id
+        })
+    } else if kind == 2 {
+        only(v, ["kind", "id", "at", "text", "color", "side", "size", "bold", "ground", "avoid", "layer", "fit"])?
+        .Label(chart.mark.Label {
+            spot: spot_in(v, "at")?, text: text(v, "text")? ?? fail wrong("text", "is missing"), color: must_color(v, "color")?
+            side: one_of(v, "side", SIDES, .Above)?, size: if v.get_view("size").is_some() { .Some(whole(v, "size", 0)?) } else { .None }
+            bold: yes(v, "bold", false)?, ground: own_color(v, "ground")?, avoid: one_of(v, "avoid", AVOIDS, .Bars)?
+            layer: one_of(v, "layer", LAYERS, .Top)?, fit, id
+        })
+    } else if kind == 3 {
+        only(v, ["kind", "id", "at", "shape", "color", "side", "size", "layer", "fit"])?
+        .Symbol(chart.mark.Symbol {
+            spot: spot_in(v, "at")?, shape: named(v, "shape", MARKS)?, color: must_color(v, "color")?, side: one_of(v, "side", SIDES, .Centre)?
+            size: number(v, "size", 1.0)?, layer: one_of(v, "layer", LAYERS, .Over)?, fit, id
+        })
+    } else if kind == 4 {
+        only(v, ["kind", "id", "from", "to", "color"])?
+        .Paint(chart.mark.Paint { from: time(v, "from")?, to: time(v, "to")?, color: must_color(v, "color")?, id })
+    } else {
+        only(v, ["kind", "id", "price", "color", "ink", "text", "fit"])?
+        .Tag(chart.mark.Tag {
+            price: must_number(v, "price")?, color: must_color(v, "color")?, ink: own_color(v, "ink")?, text: text(v, "text")? ?? "", fit, id
+        })
+    }
+}

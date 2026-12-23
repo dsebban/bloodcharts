@@ -1,0 +1,189 @@
+/// What marks promise, checked on whole charts.
+namespace chart.draw
+
+const DAY: i64 = 86400
+const INK: chart.canvas.Color = chart.canvas.Color { r: 0x11, g: 0x11, b: 0x11 }
+const RED: chart.canvas.Color = chart.canvas.Color { r: 0xd3, g: 0x2f, b: 0x2f }
+const BLUE: chart.canvas.Color = chart.canvas.Color { r: 0, g: 0x57, b: 0xd9 }
+
+fn painter() -> Painter needs { std.sys.Fs } fails { std.sys.IoError, chart.font.BadFont } {
+    Painter.new(chart.font.Font.parse(std.sys.Fs.read("fonts/roboto-regular.pack")?)?, chart.font.Font.parse(std.sys.Fs.read("fonts/roboto-bold.pack")?)?)
+}
+
+/// Sixty made-up bars, one a day, that wander between 90 and 110.
+fn sixty() -> chart.Chart {
+    let s = chart.Series { style: .Bars { colors: chart.Colors { up: INK, down: INK }, open_visible: true, thin: true }, bars: [] }
+    s.last_label = false
+    s.last_line.visible = false
+    for i in 0..60 {
+        let mid = 100.0 + 8.0 * (i.to_f64() / 7.0).sin()
+        s.bars.push(chart.Bar { time: i.to_i64() * DAY, open: mid - 0.5, high: mid + 1.5, low: mid - 1.5, close: mid + 0.5 })
+    }
+    let c = chart.Chart { width: 900, height: 500 }
+    c.series.push(s)
+    c.view = .Fit
+    c
+}
+
+fn spot(bar: i64, level: chart.mark.Level) -> chart.mark.Spot { chart.mark.Spot { time: bar * DAY, level } }
+
+fn word(id: str, bar: i64, text: str) -> chart.mark.Mark {
+    .Label(chart.mark.Label { spot: spot(bar, .High), text: text.clone(), color: INK, id: id.clone() })
+}
+
+fn overlap(a: chart.mark.Placed, b: chart.mark.Placed) -> bool { a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom }
+
+fn at(c: chart.canvas.Canvas, x: i64, y: i64) -> (u8, u8, u8) {
+    let i = (y * c.w.to_i64() + x).to_u64() * 4
+    (c.px[i], c.px[i + 1], c.px[i + 2])
+}
+
+test "the same word at the same spot is written once, and other words there stack" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    // Bar 11 is a peak, so nothing stands in the first word's way.
+    c.marks = [word("a", 11, "Test"), word("b", 11, "Test"), word("c", 11, "mTest"), word("d", 12, "Test")]
+    let _ = p.draw(c)?
+    assert p.placed[0].state == .Drawn
+    assert p.placed[1].state == .Merged(0)
+    assert p.placed[1].top == p.placed[0].top
+    assert p.placed[2].state == .Moved
+    assert p.placed[3].state == .Moved
+    assert !overlap(p.placed[0], p.placed[2]) && !overlap(p.placed[0], p.placed[3]) && !overlap(p.placed[2], p.placed[3])
+}
+
+test "no two words overlap and none covers a bar, unless it says it is crowded" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    for i in 0..60 { c.marks.push(word("w$i", i.to_i64(), "word $i")) }
+    let l = p.layout(c)?
+    let _ = p.draw(c)?
+    let free: u64 = 0
+    for i in 0..60 {
+        let a = p.placed[i]
+        if a.state is .Crowded | .Hidden { continue }
+        free += 1
+        for j in 0..i {
+            if p.placed[j].state is .Drawn | .Moved { assert !overlap(a, p.placed[j]) }
+        }
+        for k in 0..60 {
+            let x = l.time.x(l.at[0][k])
+            if x < a.left.to_f64() || x >= a.right.to_f64() { continue }
+            let b = c.series[0].bars[k]
+            assert l.price.price_y(b.low) < a.top.to_f64() || l.price.price_y(b.high) > a.bottom.to_f64() - 1.0
+        }
+    }
+    assert free > 30
+}
+
+test "a word beside its bar stays beside it" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    c.marks = [.Label(chart.mark.Label { spot: spot(30, .Close), text: "beside", color: INK, side: .Left })]
+    let l = p.layout(c)?
+    let _ = p.draw(c)?
+    let x = l.time.x(30)
+    let a = p.placed[0]
+    let gap = if a.right.to_f64() <= x { x - a.right.to_f64() } else { a.left.to_f64() - x }
+    assert gap >= 0.0 && gap <= 6.0
+}
+
+test "a time without a bar is refused with the mark's name" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    c.marks = [word("good", 3, "x"), word("late", 99, "y")]
+    let named = try {
+        let _ = p.draw(c)?
+        ""
+    } catch {
+        Unfit.Mark { mark, id, .. } => "$mark $id"
+        _ => "another"
+    }
+    assert named == "1 late"
+}
+
+test "painted bars look like bars of that colour, and the later mark wins" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    c.marks = [.Paint(chart.mark.Paint { from: 5 * DAY, to: 20 * DAY, color: RED }), .Paint(chart.mark.Paint { from: 15 * DAY, to: 30 * DAY, color: BLUE })]
+    let own = sixty()
+    for i in 5..31 { own.series[0].bars[i].color = .Some(if i < 15 { RED } else { BLUE }) }
+    let marked = p.draw(c)?
+    let wanted = p.draw(own)?
+    assert marked.px == wanted.px
+}
+
+fn slab(color: chart.canvas.Color, layer: chart.mark.Layer) -> chart.mark.Mark {
+    .Box(chart.mark.Box { from: 10 * DAY, to: 40 * DAY, low: 95.0, high: 105.0, fill: .Some(color), layer })
+}
+
+fn inside_first(mut p: Painter, c: chart.Chart) -> (u8, u8, u8) fails { Unfit } {
+    let out = p.draw(c)?
+    at(out, 300, p.placed[0].top + 20)
+}
+
+test "layers and the order within them decide what is in front" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    c.marks = [slab(RED, .Top), slab(BLUE, .Over)]
+    assert inside_first(mut p, c)? == (RED.r, RED.g, RED.b)
+    c.marks = [slab(RED, .Over), slab(BLUE, .Over)]
+    assert inside_first(mut p, c)? == (BLUE.r, BLUE.g, BLUE.b)
+}
+
+test "marks move the price scale only when they ask to" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let plain = p.layout(sixty())?
+    let c = sixty()
+    c.marks = [.Tag(chart.mark.Tag { price: 130.0, color: RED })]
+    let l = p.layout(c)?
+    assert l.price.hi == plain.price.hi && l.price.lo == plain.price.lo
+    c.marks = [.Tag(chart.mark.Tag { price: 130.0, color: RED, fit: true })]
+    assert p.layout(c)?.price.hi >= 130.0
+}
+
+test "marks leave no trace in the painter" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    let before = p.draw(c)?
+    let m = sixty()
+    m.marks = [word("a", 20, "Test"), .Line(chart.mark.Line { from: spot(2, .Low), to: spot(50, .Low), stroke: chart.mark.Stroke { color: RED, width: 2, dash: .Dashed } })]
+    let first = p.draw(m)?
+    let second = p.draw(m)?
+    let after = p.draw(c)?
+    assert first.px == second.px
+    assert first.px != before.px
+    assert before.px == after.px
+}
+
+test "a mark changes nothing it does not cover" {
+    let p = provide { std.sys.SystemFs } { painter()? }
+    let c = sixty()
+    // Without a grid, how a dashed series is drawn depends on what was drawn before it.
+    c.options.vert_lines.visible = false
+    c.options.horz_lines.visible = false
+    let level = chart.Series { style: .Line { color: BLUE, width: 1, dash: .Dashed, shape: .Simple }, bars: [chart.point(20 * DAY, 100.3), chart.point(50 * DAY, 100.3)] }
+    c.series.push(level)
+    let plain = p.draw(c)?
+    c.marks = [.Line(chart.mark.Line { from: spot(1, .At(97.0)), to: spot(5, .At(97.0)), stroke: chart.mark.Stroke { color: RED, dash: .Dashed }, layer: .Under })]
+    let marked = p.draw(c)?
+    let a = p.placed[0]
+    let inside: u64 = 0
+    for y in 0i64..500 {
+        for x in 0i64..900 {
+            if at(plain, x, y) == at(marked, x, y) { continue }
+            assert x >= a.left - 1 && x <= a.right && y >= a.top - 1 && y <= a.bottom
+            inside += 1
+        }
+    }
+    assert inside > 0
+}
+
+test "a mistake in JSON is reported with its full path" {
+    let bad = "{\"width\":300,\"height\":200,\"series\":[{\"type\":\"line\",\"options\":{},\"data\":[]}],\"marks\":[{\"kind\":\"tag\",\"price\":1,\"color\":\"#111\"},{\"kind\":\"line\",\"from\":{\"time\":\"2024-02-30\",\"price\":1}}]}"
+    let at = try {
+        let _ = chart.read.chart_of(std.bytes.of_str(bad))?
+        ""
+    } catch { chart.read.Wrong { at, .. } => at.clone() }
+    assert at == "marks[1].from.time"
+}

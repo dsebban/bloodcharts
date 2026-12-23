@@ -23,6 +23,16 @@ const mistakes = [
   ['png.blood', 'if fresh { leaf += 1 } else { node += 1 }', 'if pick == leaf { leaf += 1 } else { node += 1 }', 'every set of six counts'],
   ['png.blood', 'if deepest <= most {', 'if deepest <= most + 1 {', 'every set of six counts'],
   ['png.blood', 'now & 0x0000_ff00 | 0x0001_0000).wrapping_sub(above & 0x0000_ff00)', 'now & 0x0000_ff00 | 0x0001_0000).wrapping_sub(above & 0x0000_fe00)', 'every small picture'],
+  ['overlay.blood', 'if o.text == w.text && o.side', 'if o.side', 'the same word at the same spot'],
+  ['overlay.blood', 'near.left.floor() - near.left, near.top.floor() - near.top', '0.0, 0.0', 'no two words overlap'],
+  ['overlay.blood', 'for t in taken { if at.meets(t)', 'for t in taken { if false && at.meets(t)', 'no two words overlap'],
+  ['overlay.blood', 'if at.meets(r) { step', 'if false && at.meets(r) { step', 'no two words overlap'],
+  ['overlay.blood', '.Left => [(first, -1.0, 0.0), (first, 1.0, 0.0)', '.Left => [(first.moved(-90.0, 0.0), -1.0, 0.0), (first.moved(-90.0, 0.0), 1.0, 0.0)', 'a word beside its bar'],
+  ['overlay.blood', 'if i < bars.len() && bars[i].time == time { .Some(i) } else { .None }', 'if i < bars.len() { .Some(i) } else { .Some(0) }', 'a time without a bar'],
+  ['overlay.blood', '.color = .Some(p.color)', '.color = .Some(out.series[0].bars[i].color ?? p.color)', 'painted bars look like'],
+  ['draw.blood', 'p.draw_marks(mut out, l, c, .Over)\n    p.draw_marks(mut out, l, c, .Top)', 'p.draw_marks(mut out, l, c, .Top)\n    p.draw_marks(mut out, l, c, .Over)', 'layers and the order'],
+  ['overlay.blood', '.Tag(t) => if t.fit { prices.push', '.Tag(t) => if true { prices.push', 'marks move the price scale'],
+  ['overlay.blood', '    p.recent = kept\n', '', 'a mark changes nothing it does not cover'],
 ]
 
 const copy = mkdtempSync(join(tmpdir(), 'plant-'))

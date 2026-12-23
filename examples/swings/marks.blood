@@ -1,0 +1,41 @@
+/// Finds turning points and says how to mark them. It draws nothing itself, so it needs neither fonts nor permissions.
+namespace swings
+
+const UP: chart.canvas.Color = chart.canvas.Color { r: 0x2e, g: 0x7d, b: 0x32 }
+const DOWN: chart.canvas.Color = chart.canvas.Color { r: 0xd3, g: 0x2f, b: 0x2f }
+const SHADE: chart.canvas.Color = chart.canvas.Color { r: 0xdc, g: 0xe8, b: 0xfb }
+
+/// A word at every bar that is higher, or lower, than `reach` bars on both sides, and a box over the last stretch between a
+/// high and a low.
+pub fn marks_of(bars: [chart.Bar], reach: u64) -> Vec<chart.mark.Mark> requires reach > 0 {
+    let out: Vec<chart.mark.Mark> = []
+    let high: Option<u64> = .None
+    let low: Option<u64> = .None
+    for i in reach..std.num.max(bars.len(), reach * 2) - reach {
+        let top = true
+        let bottom = true
+        for j in i - reach..i + reach + 1 {
+            if j == i { continue }
+            top = top && bars[j].high < bars[i].high
+            bottom = bottom && bars[j].low > bars[i].low
+        }
+        let day = chart.scale.date(bars[i].time)
+        if top {
+            high = .Some(i)
+            let spot = chart.mark.Spot { time: bars[i].time, level: .High }
+            out.push(.Label(chart.mark.Label { spot, text: "High", color: DOWN, side: .Above, id: "high $day" }))
+        }
+        if bottom {
+            low = .Some(i)
+            let spot = chart.mark.Spot { time: bars[i].time, level: .Low }
+            out.push(.Label(chart.mark.Label { spot, text: "Low", color: UP, side: .Below, id: "low $day" }))
+        }
+    }
+    if high is .Some(h) && low is .Some(l) {
+        out.push(.Box(chart.mark.Box {
+            from: bars[std.num.min(h, l)].time, to: bars[std.num.max(h, l)].time, low: bars[l].low, high: bars[h].high
+            fill: .Some(SHADE), id: "last swing"
+        }))
+    }
+    out
+}

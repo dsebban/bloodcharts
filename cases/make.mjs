@@ -1,6 +1,6 @@
 // Writes the test charts. Every bar comes from the random numbers below; none is a real price.
 //     node cases/make.mjs                  the named cases, next to this file
-//     node cases/make.mjs DIR COUNT SEED   COUNT random charts for a wider search
+//     node cases/make.mjs DIR COUNT SEED [marks]   COUNT random charts for a wider search, or ones with marks
 import {mkdirSync, writeFileSync} from 'node:fs'
 import {dirname, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -93,7 +93,7 @@ const all = {
       level(at, 100, 140, bottom, color, 1),
       {type: 'bar', options: {...quiet, upColor: color, downColor: color, thinBars: true, openVisible: false},
         data: [{time: at[100], open: bottom, high: top, low: bottom, close: bottom}], autoscale: false}]
-    c.series[0].markers = [[30, 'atPriceTop', 'Top'], [60, 'atPriceBottom', 'LPS'], [120, 'atPriceMiddle', 'Middle']]
+    c.series[0].markers = [[30, 'atPriceTop', 'Top'], [60, 'atPriceBottom', 'Last'], [120, 'atPriceMiddle', 'Middle']]
       .map(([i, position, text]) => ({time: at[i], position, shape: 'circle', color: BLUE, text, size: 0, price: i === 60 ? d[i].low : d[i].high}))
     return c
   },
@@ -106,6 +106,17 @@ const all = {
     c.series[0].boxes = [box(16, 60, '#dce8fb'), box(45, 72, 'rgba(211, 47, 47, 0.2)'),
       {...box(friday + 1, friday + 20, '#e3f4e1'), from: next(d[friday].time, 1), to: next(d[friday + 20].time, 1)},
       {...box(130, 159, 'rgba(255, 193, 7, 0.35)'), to: '2030-01-01', low: -1000, high: 100000}, {...box(120, 120, '#7b1fa2'), low: d[120].close, high: d[120].close}]
+    return c
+  },
+  // The marks of chart.mark that Lightweight Charts has a counterpart for, so that Chrome can check them.
+  overlay: () => {
+    const c = house(36, 160), d = c.series[0].data, t = i => d[i].time
+    c.series = [c.series[0]]
+    c.marks = [{kind: 'box', from: t(20), to: t(66), low: d[40].low, high: d[30].high, fill: '#dce8fb'},
+      {kind: 'line', from: {time: t(70), level: 'low'}, to: {time: t(110), level: 'high'}, stroke: {color: BLUE, width: 2}},
+      {kind: 'line', from: {time: t(90), price: d[90].close}, to: {time: t(150), price: d[90].close}, stroke: {color: '#d32f2f', width: 1, style: 'dashed'}},
+      {kind: 'paint', from: t(40), to: t(55), color: '#ff9800'}, {kind: 'paint', from: t(50), to: t(60), color: '#7b1fa2'},
+      {kind: 'tag', price: d[159].close, color: '#ffeb3b'}, {kind: 'tag', price: d[159].close * 1.001, color: '#d32f2f'}]
     return c
   },
   bars: () => plain(10, 120, 'bar', {}),
@@ -224,10 +235,31 @@ function random(rnd) {
   return {width: rnd.int(200, 1700), height: rnd.int(120, 950), options, series, ...view}
 }
 
-const [dir, count, seed] = process.argv.slice(2)
+/** Any chart of one series, with marks on it that Lightweight Charts has a counterpart for. */
+function marked(rnd) {
+  let c
+  do c = random(rnd); while (!c.series.length)
+  const s = c.series[0], d = s.data
+  c.series = [s]
+  delete s.boxes
+  delete s.priceLines
+  const color = () => '#' + rnd.int(0, 0xffffff).toString(16).padStart(6, '0'), value = b => b.close ?? b.value
+  const span = () => [rnd.int(0, d.length - 1), rnd.int(0, d.length - 1)].sort((a, b) => a - b).map(i => d[i])
+  c.marks = Array.from({length: rnd.int(1, 5)}, () => {
+    const kind = rnd.pick(['box', 'line', 'paint', 'tag']), [a, b] = span()
+    if (kind === 'box') return {kind, from: a.time, to: b.time, low: value(rnd.pick(d)), high: value(rnd.pick(d)), fill: rnd.chance(0.5) ? color() : 'rgba(30, 90, 200, 0.3)'}
+    if (kind === 'paint') return {kind, from: a.time, to: b.time, color: color()}
+    if (kind === 'line' && a !== b && c.options.rightPriceScale.mode < 2) return {kind, from: {time: a.time, price: value(a)}, to: {time: b.time, price: value(rnd.pick(d))},
+      stroke: {color: color(), width: rnd.int(1, 4), style: rnd.pick(['solid', 'solid', 'solid', 'dotted', 'dashed', 'largeDashed', 'sparseDotted'])}}
+    return {kind: 'tag', price: value(a), color: color()}
+  })
+  return c
+}
+
+const [dir, count, seed, kind] = process.argv.slice(2)
 if (dir) {
   mkdirSync(dir, {recursive: true})
-  for (let i = 0; i < Number(count); i++) writeFileSync(join(dir, `r${Number(seed ?? 1)}-${i}.json`), JSON.stringify(random(dice(Number(seed ?? 1) * 100003 + i))))
+  for (let i = 0; i < Number(count); i++) writeFileSync(join(dir, `r${Number(seed ?? 1)}-${i}.json`), JSON.stringify((kind === 'marks' ? marked : random)(dice(Number(seed ?? 1) * 100003 + i))))
 } else {
   for (const [name, make] of Object.entries(all)) writeFileSync(join(dirname(fileURLToPath(import.meta.url)), name + '.json'), JSON.stringify(make()))
 }

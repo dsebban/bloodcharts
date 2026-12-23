@@ -1,0 +1,244 @@
+/// Markings that another package lays over a chart: boxes, lines, words, symbols, bar colours and price tags, all placed by
+/// time and price. An extension is any function that returns a list of these; the caller puts them in `Chart.marks`.
+/// They stand on the bars of the chart's first series, and every time they name must be the time of one of those bars.
+namespace chart.mark
+
+/// What a mark lies in front of. Within one layer, later marks lie in front of earlier ones.
+@derive(Copy, Eq)
+pub enum Layer {
+    Back   // behind the grid
+    Under  // in front of the grid, behind the bars
+    Over   // in front of every series
+    Top    // in front of all other layers
+}
+
+/// A height: one of the bar's own prices, or a price of your choice.
+@derive(Copy)
+pub enum Level {
+    High
+    Low
+    Open
+    Close
+    At(f64)
+}
+
+/// A place on the chart.
+@derive(Copy)
+pub struct Spot {
+    pub time: i64
+    pub level: Level
+    pub shift: f64 = 0.0  // bars to the right of there, which reaches past the last bar
+}
+
+/// Whether something runs on to the edge of the pane.
+@derive(Copy, Eq)
+pub enum Extend {
+    No
+    Left
+    Right
+    Both
+}
+
+@derive(Copy)
+pub struct Stroke {
+    pub color: chart.canvas.Color
+    pub width: u32 = 1  // 1 to 4
+    pub dash: chart.LineStyle = .Solid
+}
+
+@derive(Copy, Eq)
+pub enum Sides {
+    All
+    TopAndBottom
+}
+
+/// A box over the bars from one time to another. Its sides run through the middles of the first and last bar.
+pub struct Box {
+    pub from: i64
+    pub to: i64
+    pub low: f64
+    pub high: f64
+    pub fill: Option<chart.canvas.Color> = .None
+    pub border: Option<Stroke> = .None
+    pub sides: Sides = .All
+    pub extend: Extend = .No
+    pub layer: Layer = .Back         // the fill's
+    pub border_layer: Layer = .Over
+    pub fit: bool = false            // make the price scale show it whole
+    pub id: str = ""
+}
+
+pub struct Line {
+    pub from: Spot
+    pub to: Spot
+    pub stroke: Stroke
+    pub extend: Extend = .No
+    pub layer: Layer = .Over
+    pub fit: bool = false
+    pub id: str = ""
+}
+
+/// Where something stands, seen from its spot.
+@derive(Copy, Eq)
+pub enum Side {
+    Above
+    Below
+    Left
+    Right
+    Centre
+}
+
+/// What a word moves away from.
+@derive(Copy, Eq)
+pub enum Avoid {
+    Nothing
+    Words  // other words, and symbols
+    Bars   // those and the bars
+}
+
+/// A word. One that would cover something it avoids steps up or down: away from the spot when it stands above or below, either
+/// way when it stands beside it. If the opposite side of the spot is much nearer, it goes there. The same text at the same spot
+/// and side is written once.
+pub struct Label {
+    pub spot: Spot
+    pub text: str
+    pub color: chart.canvas.Color
+    pub side: Side = .Above
+    pub size: Option<u32> = .None  // the chart's font size when left out
+    pub bold: bool = false
+    pub ground: Option<chart.canvas.Color> = .None
+    pub avoid: Avoid = .Bars
+    pub layer: Layer = .Top
+    pub fit: bool = false
+    pub id: str = ""
+}
+
+/// A circle, square or arrow. The same one at the same spot and side is drawn once.
+pub struct Symbol {
+    pub spot: Spot
+    pub shape: chart.Shape
+    pub color: chart.canvas.Color
+    pub side: Side = .Centre
+    pub size: f64 = 1.0
+    pub layer: Layer = .Over
+    pub fit: bool = false
+    pub id: str = ""
+}
+
+/// Recolours the bars from one time to another, as if each had that colour of its own. Where two marks paint one bar, the
+/// later one wins.
+pub struct Paint {
+    pub from: i64
+    pub to: i64
+    pub color: chart.canvas.Color
+    pub id: str = ""
+}
+
+/// A label on the price scale.
+pub struct Tag {
+    pub price: f64
+    pub color: chart.canvas.Color
+    pub ink: Option<chart.canvas.Color> = .None  // black or white, whichever reads better
+    pub text: str = ""                           // the price when left out
+    pub fit: bool = false
+    pub id: str = ""
+}
+
+pub enum Mark {
+    Box(Box)
+    Line(Line)
+    Label(Label)
+    Symbol(Symbol)
+    Paint(Paint)
+    Tag(Tag)
+}
+
+pub fn Mark.id(m: Mark) -> str {
+    match m {
+        .Box(b) => b.id.clone()
+        .Line(l) => l.id.clone()
+        .Label(w) => w.id.clone()
+        .Symbol(s) => s.id.clone()
+        .Paint(p) => p.id.clone()
+        .Tag(t) => t.id.clone()
+    }
+}
+
+/// The name its kind has in JSON.
+pub fn Mark.kind(m: Mark) -> str {
+    match m {
+        .Box(_) => "box"
+        .Line(_) => "line"
+        .Label(_) => "label"
+        .Symbol(_) => "symbol"
+        .Paint(_) => "paint"
+        .Tag(_) => "tag"
+    }
+}
+
+/// What became of a mark.
+@derive(Copy, Eq)
+pub enum State {
+    Drawn
+    Moved        // a word or price tag that stepped aside
+    Crowded      // a word that found no free place and stands where it was asked to
+    Merged(u64)  // the same as this earlier mark, so not drawn again
+    Hidden       // outside the pane, or no bar there
+}
+
+/// Where a mark landed, in pixels of the picture. The right and bottom edges lie just past it.
+@derive(Copy, Eq)
+pub struct Placed {
+    pub state: State = .Hidden
+    pub left: i64 = 0
+    pub top: i64 = 0
+    pub right: i64 = 0
+    pub bottom: i64 = 0
+}
+
+/// The times a mark names.
+pub fn Mark.times(m: Mark) -> [Option<i64>; 2] {
+    match m {
+        .Box(b) => [.Some(b.from), .Some(b.to)]
+        .Line(l) => [.Some(l.from.time), .Some(l.to.time)]
+        .Label(w) => [.Some(w.spot.time), .None]
+        .Symbol(s) => [.Some(s.spot.time), .None]
+        .Paint(p) => [.Some(p.from), .Some(p.to)]
+        .Tag(_) => [.None, .None]
+    }
+}
+
+/// Why a mark can't be drawn, or `.None`.
+pub fn Mark.trouble(m: Mark) -> Option<str> {
+    match m {
+        .Box(b) => {
+            if !b.low.is_finite() || !b.high.is_finite() { return .Some("a price is not a number") }
+            if b.from > b.to { return .Some("from is later than to") }
+            if b.fill.is_none() && b.border.is_none() { return .Some("a box needs a fill or a border") }
+            if b.border is .Some(s) && !s.fine() { return .Some("a line must be 1 to 4 wide") }
+        }
+        .Line(l) => {
+            if !l.from.fine() || !l.to.fine() { return .Some("a price or shift is not a number") }
+            if !l.stroke.fine() { return .Some("a line must be 1 to 4 wide") }
+        }
+        .Label(w) => {
+            if !w.spot.fine() { return .Some("a price or shift is not a number") }
+            if w.text.len() == 0 { return .Some("the text is empty") }
+            if w.size is .Some(n) && (n < chart.font.MIN_SIZE || n > chart.font.MAX_SIZE) { return .Some("the size must be 8 to 24") }
+        }
+        .Symbol(s) => {
+            if !s.spot.fine() { return .Some("a price or shift is not a number") }
+            if !(s.size >= 0.0 && s.size <= 100.0) { return .Some("the size must be 0 to 100") }
+        }
+        .Paint(p) => if p.from > p.to { return .Some("from is later than to") }
+        .Tag(t) => if !t.price.is_finite() { return .Some("a price is not a number") }
+    }
+    .None
+}
+
+priv fn Stroke.fine(s: Stroke) -> bool { s.width >= 1 && s.width <= 4 }
+
+priv fn Spot.fine(s: Spot) -> bool {
+    let price = if s.level is .At(v) { v } else { 0.0 }
+    price.is_finite() && s.shift.abs() <= 1e6
+}

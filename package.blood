@@ -3,5 +3,6 @@ Package {
     name: "chart"
     version: "0.1.0"
     caps: []
+    test_caps: [.Fs]
     test_deps: [Dep { name: "image", source: .Blood }, Dep { name: "verify", source: .Blood }]
 }

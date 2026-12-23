@@ -6,7 +6,10 @@ It draws bars, candles, histograms, straight and stepped lines (solid or dashed,
 last-price labels, on one pane with a right price scale (normal, logarithmic, percentage or indexed to 100, either way up) and a
 time scale.
 
-All 38 named and 4,600 random test charts match Chrome's picture in every pixel, with the Roboto font in `fonts/`. See
+Other packages can lay their own boxes, lines, labels, symbols, bar colours and price tags over a chart, without changing this one. See
+[marks](.agents/skills/drawing-charts/reference/marks.md).
+
+All 39 named and 4,800 random test charts match Chrome's picture in every pixel, with the Roboto font in `fonts/`. See
 [cases](cases/README.md) for the setup and each chart's numbers, and [bench](bench/README.md) for the speed.
 
 Not there yet: curved lines, areas, baselines, point markers, a left scale, several panes, watermarks and the crosshair. Text is limited to the
@@ -30,17 +33,30 @@ let png = encoder.encode(picture)                           // .None when the ba
 
 Keep the painter and the encoder for the next chart.
 
+To add markings, write a function that returns a `Vec<chart.mark.Mark>` and put the list in the chart's `marks`. `painter.placed` then says
+where each one landed. [examples/swings](examples/swings) is a small package that does this.
+
 ## Use the command
 
 ```sh
-CHROME=/path/to/chrome node oracle/oracle.mjs out/theirs cases/*.json   # the original, in Chrome
 blood build chart_cli.main --release -o out/chart
+out/chart out/pictures my-chart.json --json             # prints where every mark landed, or what is wrong
+make-charts | out/chart out/pictures - --json           # one chart per line on standard input
+```
+
+The [command's reference](.agents/skills/drawing-charts/reference/command.md) lists the chart format, the report and the errors. Coding
+agents can load the whole folder as a skill: [.agents/skills/drawing-charts](.agents/skills/drawing-charts/SKILL.md).
+
+To compare with the original:
+
+```sh
+CHROME=/path/to/chrome node oracle/oracle.mjs out/theirs cases/*.json   # the original, in Chrome
 out/chart out/ours --against out/theirs cases/*.json
 ```
 
 ## What is proved
 
-`blood test` runs these. `node tools/plant.mjs` puts 15 mistakes into the code, one at a time, and checks that each makes its test fail.
+`blood test` runs these. `node tools/plant.mjs` puts 25 mistakes into the code, one at a time, and checks that each makes its test fail.
 
 Proved, by going through every case:
 
@@ -54,8 +70,9 @@ Proved, by going through every case:
 Checked while running: every array index and whole-number overflow, by Blood itself; that a canvas has an allowed size and an area lies on
 it; that labels are at least one bar apart. The library refuses unordered times and prices that aren't numbers.
 
-Only tested: bar and price coordinates and price labels, on random charts, because decimals have too many values to go through. The match
-with Chrome is tested too, chart by chart. It isn't proved for charts we haven't drawn.
+Only tested: what marks promise (labels that keep clear of each other and of the bars, merging, layers, and bars that stay as they were),
+on a few whole charts. Also bar and price coordinates and price labels, on random charts, because decimals have too many values to go
+through. The match with Chrome is tested too, chart by chart. It isn't proved for charts we haven't drawn.
 
 ## Credit and licence
 

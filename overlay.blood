@@ -1,0 +1,450 @@
+/// Places the marks of chart.mark on a chart and draws them. Series never notice them: with or without marks, the bars' pixels
+/// stay the same wherever no mark lies on them.
+namespace chart.draw
+
+const GAP: f64 = 4.0          // between a spot and the word or symbol beside it
+const REACH: f64 = 10.0       // how many of its own heights a word may step aside
+const FAR: f64 = 10000.0      // coordinates past this are cut off before drawing
+
+/// A place in pixels, edges between pixels.
+@derive(Copy)
+priv struct Room {
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+@inline
+priv fn Room.meets(a: Room, b: Room) -> bool { a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom }
+
+priv fn Room.moved(a: Room, dx: f64, dy: f64) -> Room { Room { left: a.left + dx, top: a.top + dy, right: a.right + dx, bottom: a.bottom + dy } }
+
+/// The first series as marks see it.
+priv struct Ground {
+    scale: chart.scale.PriceScale
+    w: f64
+    h: f64
+}
+
+fn Layout.ground(l: Layout, c: chart.Chart) -> Option<Ground> {
+    if c.series.len() == 0 || l.time.count == 0 { return .None }
+    let first = first_value(c.series[0], l.at[0], l.time.visible())?
+    let scale = l.price
+    scale.first = first
+    let pane = l.pane()
+    .Some(Ground { scale, w: pane.w.to_f64(), h: pane.h.to_f64() })
+}
+
+/// The first series' bar at a time.
+fn bar_at(c: chart.Chart, time: i64) -> Option<u64> {
+    if c.series.len() == 0 { return .None }
+    let bars: [chart.Bar] = c.series[0].bars
+    let i = lower_time(bars, time)
+    if i < bars.len() && bars[i].time == time { .Some(i) } else { .None }
+}
+
+/// The bars from one time to another: the first, and one past the last.
+priv fn bars_in(c: chart.Chart, from: i64, to: i64) -> (u64, u64) {
+    if c.series.len() == 0 { return (0, 0) }
+    let bars: [chart.Bar] = c.series[0].bars
+    let a = lower_time(bars, from)
+    let b = lower_time(bars, to)
+    if b < bars.len() && bars[b].time == to { b += 1 }
+    (a, b)
+}
+
+priv fn price_at(b: chart.Bar, level: chart.mark.Level) -> f64 {
+    match level {
+        .High => b.high
+        .Low => b.low
+        .Open => b.open
+        .Close => b.close
+        .At(v) => v
+    }
+}
+
+priv fn Layout.point(l: Layout, g: Ground, c: chart.Chart, s: chart.mark.Spot) -> Option<(f64, f64)> {
+    let i = bar_at(c, s.time)?
+    // Rounded the way a line series is, which decides how the dashes of a level line fall.
+    let y = g.scale.y(price_at(c.series[0].bars[i], s.level), g.scale.factor())
+    if !y.is_finite() { return .None }
+    .Some((l.time.x(l.at[0][i]) + s.shift * l.time.spacing, y))
+}
+
+/// The prices the scale has to show for marks that ask for it.
+fn Layout.wanted(l: Layout, c: chart.Chart, view: (i64, i64)) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = 0.0 - lo
+    for m in c.marks {
+        let prices: Vec<f64> = []
+        match m {
+            .Box(b) => if b.fit {
+                let (from, to) = bars_in(c, b.from, b.to)
+                let left = b.extend == .Left || b.extend == .Both
+                let right = b.extend == .Right || b.extend == .Both
+                if from < to && (left || l.at[0][from] <= view.1) && (right || l.at[0][to - 1] >= view.0) {
+                    prices.push(b.low)
+                    prices.push(b.high)
+                }
+            }
+            .Line(n) => if n.fit { for s in [n.from, n.to] { if l.price_in(c, s, view) is .Some(v) { prices.push(v) } } }
+            .Label(w) => if w.fit { if l.price_in(c, w.spot, view) is .Some(v) { prices.push(v) } }
+            .Symbol(s) => if s.fit { if l.price_in(c, s.spot, view) is .Some(v) { prices.push(v) } }
+            .Tag(t) => if t.fit { prices.push(t.price) }
+            .Paint(_) => { }
+        }
+        for v in prices {
+            let at = l.price.logical(v)
+            lo = std.f64.min(lo, at)
+            hi = std.f64.max(hi, at)
+        }
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+
+/// A spot's price, if its bar is in view.
+priv fn Layout.price_in(l: Layout, c: chart.Chart, s: chart.mark.Spot, view: (i64, i64)) -> Option<f64> {
+    let i = bar_at(c, s.time)?
+    let at = l.at[0][i].to_f64() + s.shift
+    if at < view.0.to_f64() || at > view.1.to_f64() { return .None }
+    .Some(price_at(c.series[0].bars[i], s.level))
+}
+
+/// The chart with its bars painted, or `.None` when no mark paints any.
+fn painted(c: chart.Chart) -> Option<chart.Chart> {
+    let any = false
+    for m in c.marks { any = any || m is .Paint(_) }
+    if !any || c.series.len() == 0 { return .None }
+    let out = c.clone()
+    for m in c.marks {
+        let .Paint(p) = m else { continue }
+        let (from, to) = bars_in(c, p.from, p.to)
+        for i in from..to { out.series[0].bars[i].color = .Some(p.color) }
+    }
+    .Some(out)
+}
+
+// ---- finding everyone a place ----
+
+fn Painter.place(mut p: Painter, l: Layout, c: chart.Chart) {
+    p.placed.clear()
+    for _ in 0..c.marks.len() { p.placed.push(chart.mark.Placed { }) }
+    if c.marks.len() == 0 { return }
+    let .Some(g) = l.ground(c) else { return }
+    let taken: Vec<Room> = []
+    // Symbols stand still, so words have to know all of them first.
+    for k in 0..c.marks.len() {
+        match c.marks[k] {
+            .Box(b) => if l.box_room(g, c, b) is .Some(r) { p.placed[k] = shown(r, g, .Drawn) }
+            .Line(n) => if l.ends(g, c, n) is .Some(e) {
+                let half = n.stroke.width.to_f64() / 2.0
+                let r = Room {
+                    left: std.f64.min(e.0, e.2) - half, top: std.f64.min(e.1, e.3) - half
+                    right: std.f64.max(e.0, e.2) + half, bottom: std.f64.max(e.1, e.3) + half
+                }
+                p.placed[k] = shown(r, g, .Drawn)
+            }
+            .Symbol(s) => if l.symbol_at(g, c, s) is .Some((x, y, size)) {
+                let half = size / 2.0
+                let r = Room { left: x - half, top: y - half, right: x + half + 1.0, bottom: y + half + 1.0 }
+                p.placed[k] = shown(r, g, .Drawn)
+                for j in 0..k {
+                    let .Symbol(o) = c.marks[j] else { continue }
+                    if p.placed[j].state != .Drawn || o.shape != s.shape || o.color != s.color || o.side != s.side || o.size != s.size { continue }
+                    if p.placed[j].left == p.placed[k].left && p.placed[j].top == p.placed[k].top { p.placed[k].state = .Merged(j) }
+                }
+                if p.placed[k].state == .Drawn && size > 0.0 { taken.push(r) }
+            }
+            .Paint(a) => {
+                let (from, to) = bars_in(c, a.from, a.to)
+                if from < to {
+                    let left = l.time.x(l.at[0][from]) - l.time.spacing / 2.0
+                    let right = l.time.x(l.at[0][to - 1]) + l.time.spacing / 2.0
+                    let top = std.f64.INFINITY
+                    let bottom = 0.0 - top
+                    for b in c.series[0].bars[from..to] {
+                        for v in [b.high, b.low] {
+                            top = std.f64.min(top, g.scale.price_y(v))
+                            bottom = std.f64.max(bottom, g.scale.price_y(v))
+                        }
+                    }
+                    if (top + bottom).is_finite() { p.placed[k] = shown(Room { left, top, right, bottom: bottom + 1.0 }, g, .Drawn) }
+                }
+            }
+            .Tag(_) => { }  // the price scale places these as it draws them
+            .Label(_) => { }
+        }
+    }
+    let spots: Vec<(u64, f64, f64)> = []  // each word so far, with its spot
+    for k in 0..c.marks.len() {
+        let .Label(w) = c.marks[k] else { continue }
+        let .Some((x, y)) = l.point(g, c, w.spot) else { continue }
+        if x < 0.0 || x > g.w || y < 0.0 || y > g.h { continue }
+        let twin: Option<u64> = .None
+        for s in spots {
+            let .Label(o) = c.marks[s.0] else { continue }
+            if o.text == w.text && o.side == w.side && (s.1 - x).abs() < 0.5 && (s.2 - y).abs() < 0.5 { twin = .Some(s.0) }
+        }
+        if twin is .Some(j) {
+            p.placed[k] = p.placed[j]
+            p.placed[k].state = .Merged(j)
+            continue
+        }
+        spots.push((k, x, y))
+        let size = w.size ?? c.options.font_size
+        let wide = if w.bold { p.bold.width(w.text, size) } else { p.regular.width(w.text, size) }
+        let pad = if w.ground.is_some() { 3.0 } else { 0.0 }
+        // On whole pixels from the start, so that words which touch don't share a row once drawn.
+        let near = beside(x, y, wide.ceil() + pad * 2.0, (size.to_f64() * 1.2).ceil() + pad, w.side)
+        let r = near.moved(near.left.floor() - near.left, near.top.floor() - near.top)
+        let (at, state) = l.free_place(g, c, w, r, taken)
+        taken.push(at)
+        p.placed[k] = shown(at, g, state)
+    }
+}
+
+/// A mark's place in whole pixels, cut to the pane, or hidden when nothing of it is left.
+priv fn shown(r: Room, g: Ground, state: chart.mark.State) -> chart.mark.Placed {
+    let left = std.f64.max(r.left, 0.0).floor().to_i64()
+    let top = std.f64.max(r.top, 0.0).floor().to_i64()
+    let right = std.f64.min(r.right, g.w).ceil().to_i64()
+    let bottom = std.f64.min(r.bottom, g.h).ceil().to_i64()
+    if left >= right || top >= bottom { return chart.mark.Placed { } }
+    chart.mark.Placed { state, left, top, right, bottom }
+}
+
+/// A place of this size beside a point.
+priv fn beside(x: f64, y: f64, w: f64, h: f64, side: chart.mark.Side) -> Room {
+    let left = match side {
+        .Left => x - GAP - w
+        .Right => x + GAP
+        _ => x - w / 2.0
+    }
+    let top = match side {
+        .Above => y - GAP - h
+        .Below => y + GAP
+        _ => y - h / 2.0
+    }
+    Room { left, top, right: left + w, bottom: top + h }
+}
+
+/// Where a word goes: the nearest free place on its own side, else on the opposite one, else where it was asked to be. When
+/// the bars leave no place, it settles for keeping clear of the other words.
+priv fn Layout.free_place(l: Layout, g: Ground, c: chart.Chart, w: chart.mark.Label, asked: Room, taken: [Room]) -> (Room, chart.mark.State) {
+    if w.avoid == .Nothing { return (asked, .Drawn) }
+    // A word that sticks out at the side of the pane comes in first.
+    let inward = std.f64.max(0.0 - asked.left, 0.0)
+    if inward == 0.0 { inward = std.f64.min(g.w - asked.right, 0.0) }
+    let first = if asked.right - asked.left <= g.w { asked.moved(inward, 0.0) } else { asked }
+    let tall = asked.bottom - asked.top
+    let deep = tall + GAP * 2.0
+    let wide = asked.right - asked.left + GAP * 2.0
+    // Where to start, which way to walk, and what it costs to start there. A word beside its bar walks up and down, so it stays
+    // beside that bar; the opposite side is worth two heights of walking.
+    let ways: [(Room, f64, f64); 4] = match w.side {
+        .Above => [(first, -1.0, 0.0), (first.moved(0.0, deep), 1.0, 2.0 * tall), (first, 0.0, 0.0), (first, 0.0, 0.0)]
+        .Below => [(first, 1.0, 0.0), (first.moved(0.0, 0.0 - deep), -1.0, 2.0 * tall), (first, 0.0, 0.0), (first, 0.0, 0.0)]
+        .Left => [(first, -1.0, 0.0), (first, 1.0, 0.0), (first.moved(wide, 0.0), -1.0, 2.0 * tall), (first.moved(wide, 0.0), 1.0, 2.0 * tall)]
+        .Right => [(first, -1.0, 0.0), (first, 1.0, 0.0), (first.moved(0.0 - wide, 0.0), -1.0, 2.0 * tall), (first.moved(0.0 - wide, 0.0), 1.0, 2.0 * tall)]
+        .Centre => [(first, -1.0, 0.0), (first, 1.0, 0.0), (first, 0.0, 0.0), (first, 0.0, 0.0)]
+    }
+    for bars in [true, false] {
+        if bars && w.avoid != .Bars { continue }
+        let best: Option<(Room, f64)> = .None
+        for (start, way, extra) in ways {
+            if way == 0.0 { continue }
+            let .Some((at, far)) = l.slide(g, c, start, way, taken, bars) else { continue }
+            let cost = far + extra
+            if best is .Some(b) && b.1 <= cost { continue }
+            best = .Some((at, cost))
+        }
+        if best is .Some(b) {
+            let same = (b.0.left - asked.left).abs() < 0.5 && (b.0.top - asked.top).abs() < 0.5
+            return (b.0, if same { .Drawn } else { .Moved })
+        }
+    }
+    (first, .Crowded)
+}
+
+/// Go up (-1) or down (1) from `start` until nothing is in the way. Each step ends just past everything it met, so steps are few.
+priv fn Layout.slide(l: Layout, g: Ground, c: chart.Chart, start: Room, way: f64, taken: [Room], bars: bool) -> Option<(Room, f64)> {
+    let at = start
+    let most = (start.bottom - start.top) * REACH
+    loop {
+        if at.left < 0.0 || at.top < 0.0 || at.right > g.w || at.bottom > g.h { return .None }
+        let far = (at.top - start.top).abs()
+        if far > most { return .None }
+        let step: f64 = 0.0
+        for t in taken { if at.meets(t) { step = std.f64.max(step, past(at, t, way)) } }
+        if bars {
+            let s: view chart.Series = c.series[0]
+            let row: [i64] = l.at[0]
+            // Bars whose stem or ticks can touch the word.
+            let near = l.time.spacing / 2.0
+            let i = lower(row, l.time.index_near(at.left - near))
+            while i < row.len() {
+                let x = l.time.x(row[i])
+                if x - near >= at.right { break }
+                let b = s.bars[i]
+                let y1 = g.scale.price_y(b.high)
+                let y2 = g.scale.price_y(b.low)
+                let r = Room { left: x - near, top: std.f64.min(y1, y2) - 1.0, right: x + near, bottom: std.f64.max(y1, y2) + 2.0 }
+                if at.meets(r) { step = std.f64.max(step, past(at, r, way)) }
+                i += 1
+            }
+        }
+        if step == 0.0 { return .Some((at, far)) }
+        at = at.moved(0.0, way * step.ceil())
+    }
+}
+
+/// How far `a` has to go this way to leave `b` behind, and at least a pixel.
+priv fn past(a: Room, b: Room, way: f64) -> f64 { std.f64.max(if way < 0.0 { a.bottom - b.top } else { b.bottom - a.top }, 1.0) }
+
+priv fn Layout.box_room(l: Layout, g: Ground, c: chart.Chart, b: chart.mark.Box) -> Option<Room> {
+    let (from, to) = bars_in(c, b.from, b.to)
+    if from >= to { return .None }
+    let y1 = g.scale.price_y(b.low)
+    let y2 = g.scale.price_y(b.high)
+    if !(y1 + y2).is_finite() { return .None }
+    let left = if b.extend == .Left || b.extend == .Both { 0.0 - FAR } else { l.time.x(l.at[0][from]) }
+    let right = if b.extend == .Right || b.extend == .Both { FAR + g.w } else { l.time.x(l.at[0][to - 1]) }
+    // Whole pixels, both edge pixels included, like the boxes of a series.
+    .Some(Room { left: inside(left, g.w), top: inside(std.f64.min(y1, y2), g.h), right: inside(right, g.w) + 1.0, bottom: inside(std.f64.max(y1, y2), g.h) + 1.0 })
+}
+
+@inline
+priv fn inside(v: f64, end: f64) -> f64 { chart.scale.round(std.f64.min(std.f64.max(v, 0.0 - FAR), end + FAR)) }
+
+/// A line's two ends after it has been run on and cut to the pane's surroundings.
+priv fn Layout.ends(l: Layout, g: Ground, c: chart.Chart, n: chart.mark.Line) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0) = l.point(g, c, n.from)?
+    let (x1, y1) = l.point(g, c, n.to)?
+    if x0 > x1 {
+        std.mem.swap(mut x0, mut x1)
+        std.mem.swap(mut y0, mut y1)
+    }
+    let edge = 10.0  // past the pane, so that no line's end shows
+    if x1 > x0 {
+        let slope = (y1 - y0) / (x1 - x0)
+        if (n.extend == .Left || n.extend == .Both) && x0 > 0.0 - edge {
+            y0 -= slope * (x0 + edge)
+            x0 = 0.0 - edge
+        }
+        if (n.extend == .Right || n.extend == .Both) && x1 < g.w + edge {
+            y1 += slope * (g.w + edge - x1)
+            x1 = g.w + edge
+        }
+    }
+    let far = std.f64.max(std.f64.max(x0.abs(), y0.abs()), std.f64.max(x1.abs(), y1.abs()))
+    if far <= FAR + std.f64.max(g.w, g.h) { return .Some((x0, y0, x1, y1)) }
+    // Liang and Barsky's cut.
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    let dx = x1 - x0
+    let dy = y1 - y0
+    for (d, room) in [(0.0 - dx, x0 + FAR), (dx, g.w + FAR - x0), (0.0 - dy, y0 + FAR), (dy, g.h + FAR - y0)] {
+        if d == 0.0 {
+            if room < 0.0 { return .None }
+        } else if d < 0.0 {
+            from = std.f64.max(from, room / d)
+        } else {
+            to = std.f64.min(to, room / d)
+        }
+    }
+    if from > to { return .None }
+    .Some((x0 + dx * from, y0 + dy * from, x0 + dx * to, y0 + dy * to))
+}
+
+/// A symbol's middle and size.
+priv fn Layout.symbol_at(l: Layout, g: Ground, c: chart.Chart, s: chart.mark.Symbol) -> Option<(f64, f64, f64)> {
+    let (x, y) = l.point(g, c, s.spot)?
+    if x < 0.0 - FAR || x > g.w + FAR || y < 0.0 - FAR || y > g.h + FAR { return .None }
+    let size = shape_height(l.time.spacing) * s.size
+    let r = beside(x, y, size, size, s.side)
+    .Some((whole((r.left + r.right) / 2.0).to_f64() + 0.5, (r.top + r.bottom) / 2.0, size))
+}
+
+// ---- drawing ----
+
+fn Painter.draw_marks(mut p: Painter, mut out: chart.canvas.Canvas, l: Layout, c: chart.Chart, layer: chart.mark.Layer) {
+    if c.marks.len() == 0 { return }
+    let .Some(g) = l.ground(c) else { return }
+    // Dashes always fall as they do once Chrome has drawn a grid both ways a few times, which any usual chart has, whatever really
+    // came before. And nothing drawn after a mark can tell that it was there.
+    let kept = std.mem.replace(mut p.recent, Recent { stopped: true })
+    for k in 0..c.marks.len() {
+        let at = p.placed[k]
+        if at.state is .Hidden | .Merged(_) { continue }
+        match c.marks[k] {
+            .Box(b) => {
+                let .Some(r) = l.box_room(g, c, b) else { continue }
+                if b.layer == layer && b.fill is .Some(fill) {
+                    out.rect(r.left.to_i64(), r.top.to_i64(), (r.right - r.left).to_i64(), (r.bottom - r.top).to_i64(), fill.premultiplied())
+                }
+                if b.border_layer == layer && b.border is .Some(s) { p.draw_border(mut out, r, s, b.sides) }
+            }
+            .Line(n) => {
+                if n.layer != layer { continue }
+                let .Some(e) = l.ends(g, c, n) else { continue }
+                p.recent = Recent { stopped: true }
+                p.ink(mut out, [chart.path.at(e.0, e.1), chart.path.at(e.2, e.3)], n.stroke.width, n.stroke.dash, 0.0, true, n.stroke.color.premultiplied())
+            }
+            .Symbol(s) => {
+                if s.layer != layer { continue }
+                let .Some((x, y, size)) = l.symbol_at(g, c, s) else { continue }
+                if size > 0.0 { p.draw_shape(mut out, s.shape, x, y, size, s.color.premultiplied()) }
+            }
+            .Label(w) => {
+                if w.layer != layer { continue }
+                if w.ground is .Some(ground) { out.rect(at.left, at.top, at.right - at.left, at.bottom - at.top, ground.premultiplied()) }
+                let size = w.size ?? c.options.font_size
+                let pad = if w.ground.is_some() { 3.0 } else { 0.0 }
+                let x = at.left.to_f64() + pad
+                let y = (at.top + at.bottom).to_f64() / 2.0
+                if w.bold { p.bold.write(mut out, w.text, x, y, size, w.color) } else { p.regular.write(mut out, w.text, x, y, size, w.color) }
+            }
+            .Paint(_) | .Tag(_) => { }
+        }
+    }
+    p.recent = kept
+}
+
+/// A border inside the box's outermost pixels when it is 1 wide, and centred on them when wider.
+priv fn Painter.draw_border(mut p: Painter, mut c: chart.canvas.Canvas, r: Room, s: chart.mark.Stroke, sides: chart.mark.Sides) {
+    let over = s.color.premultiplied()
+    let wide = s.width.to_i64()
+    let left = r.left.to_i64()
+    let top = r.top.to_i64()
+    let right = r.right.to_i64() - 1
+    let bottom = r.bottom.to_i64() - 1
+    let half = wide / 2
+    // The upright sides stop where the level ones begin, so a see-through colour stays even at the corners.
+    let (from, to) = (left - half, right - half + wide)
+    let (high, low) = (top - half + wide, bottom - half)
+    for y in [top, bottom] {
+        if y == bottom && bottom == top { break }
+        p.side(mut c, y, from, to, wide, false, s.dash, over)
+    }
+    if bottom == top { p.side(mut c, top, from, to, wide, false, s.dash, over) }
+    if sides == .All && high < low {
+        p.side(mut c, left, high, low, wide, true, s.dash, over)
+        if right > left { p.side(mut c, right, high, low, wide, true, s.dash, over) }
+    }
+}
+
+priv fn Painter.side(mut p: Painter, mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, wide: i64, upright: bool, dash: chart.LineStyle, over: u32) {
+    if dash == .Solid {
+        let edge = at - wide / 2
+        if upright { c.rect(edge, from, wide, to - from, over) } else { c.rect(from, edge, to - from, wide, over) }
+        return
+    }
+    // A long way outside the pane there is nothing to see, only dashes to count.
+    let period = pattern(dash)
+    let step = (period.0 + period.1) * wide
+    let start = if from < 0 - step { from + (0 - from) / step * step } else { from }
+    let end = (if upright { c.area.h } else { c.area.w }).to_i64() + step
+    p.recent = Recent { stopped: true }
+    if start < end { p.straight(mut c, at, start, std.num.min(to, end), wide, upright, 0.0, true, dash, over) }
+}

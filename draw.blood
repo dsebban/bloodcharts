@@ -8,6 +8,7 @@ pub struct Painter {
     pen: chart.fill.Pen
     path: chart.path.Path
     recent: Recent
+    pub placed: Vec<chart.mark.Placed>  // where each mark of the last chart landed, in the order of `Chart.marks`
 }
 
 /// Chrome keeps count of the outlines a canvas draws. After five general ones it stops looking for single lines, whose even
@@ -56,7 +57,7 @@ priv fn Recent.again(r: Recent, frames: u32) -> Recent {
 pub fn Painter.new(move regular: chart.font.Font, move bold: chart.font.Font) -> Painter {
     Painter {
         regular: chart.font.Writer.new(regular), bold: chart.font.Writer.new(bold)
-        pen: chart.fill.Pen.new(), path: chart.path.Path.new(), recent: Recent { }
+        pen: chart.fill.Pen.new(), path: chart.path.Path.new(), recent: Recent { }, placed: []
     }
 }
 
@@ -67,6 +68,7 @@ pub enum Unfit {
     FontSize
     Unordered { series: u64 }      // its times must rise from bar to bar
     NotANumber { series: u64 }
+    Mark { mark: u64, id: str, why: str }
 }
 
 const TICK: f64 = 5.0
@@ -107,6 +109,14 @@ priv fn check(c: chart.Chart) fails { Unfit } {
         }
         for b in s.boxes {
             if !(b.low + b.high).is_finite() { fail .NotANumber { series: i } }
+        }
+    }
+    for i in 0..c.marks.len() {
+        if c.marks[i].trouble() is .Some(why) { fail .Mark { mark: i, id: c.marks[i].id(), why } }
+        for t in c.marks[i].times() {
+            if t is .Some(time) && bar_at(c, time).is_none() {
+                fail .Mark { mark: i, id: c.marks[i].id(), why: "no bar of the first series has the time ${chart.scale.date(time)}" }
+            }
         }
     }
 }
@@ -258,6 +268,13 @@ priv fn Layout.settle(mut l: Layout, c: chart.Chart) {
             below = std.f64.max(below, marker_room(room, s.markers, .BelowBar))
         }
     }
+    if c.marks.len() > 0 && first_value(c.series[0], l.at[0], view) is .Some(first) {
+        l.price.first = first
+        if l.wanted(c, view) is .Some((least, most)) {
+            lo = std.f64.min(lo, least)
+            hi = std.f64.max(hi, most)
+        }
+    }
     let height = l.price.height
     let top = o.margin_top * height + above
     let bottom = o.margin_bottom * height + below
@@ -372,7 +389,12 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
 
 /// Draw the chart on a canvas, over whatever it held. Drawing many charts of one size on one canvas saves making the memory anew.
 pub fn Painter.draw_on(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart) fails { Unfit } {
+    if painted(c) is .Some(own) { p.paint(mut out, own)? } else { p.paint(mut out, c)? }
+}
+
+priv fn Painter.paint(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart) fails { Unfit } {
     let l = p.layout(c)?
+    p.place(l, c)
     let o = c.options
     let back = o.background.premultiplied()
     let plain = back >> 24 == 255 && l.width == c.width && l.height == c.height
@@ -410,8 +432,12 @@ pub fn Painter.draw_on(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Ch
 
 priv fn Painter.draw_pane(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart, l: Layout, marks: [chart.scale.TimeMark]) {
     for i in 0..c.series.len() { draw_boxes(mut out, l, c.series[i], l.at[i]) }
+    p.draw_marks(mut out, l, c, .Back)
     p.draw_grid(mut out, l, marks, c.options)
+    p.draw_marks(mut out, l, c, .Under)
     for i in 0..c.series.len() { p.draw_series(mut out, c, l, i) }
+    p.draw_marks(mut out, l, c, .Over)
+    p.draw_marks(mut out, l, c, .Top)
 }
 
 @inline
@@ -447,7 +473,7 @@ priv fn pattern(s: chart.LineStyle) -> (i64, i64) {
 
 /// A line along the pixels from `from` to `to`, its middle at `at`. The grid shifts its lines half a pixel along as well,
 /// and draws them all as one path, so only a line `alone` can take the short way with even dashes.
-priv fn Painter.straight(mut p: Painter, mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, width: i64, upright: bool, shift: f32, alone: bool, dash: chart.LineStyle, over: u32) {
+fn Painter.straight(mut p: Painter, mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, width: i64, upright: bool, shift: f32, alone: bool, dash: chart.LineStyle, over: u32) {
     if dash == .Solid && width > 1 && shift == 0.0 {
         let side = at - width / 2
         if upright { c.rect(side, from, width, to - from, over) } else { c.rect(from, side, to - from, width, over) }
@@ -529,6 +555,7 @@ priv fn Painter.draw_times(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout
 
 /// A price on a coloured ground, on the price scale.
 priv struct Tag {
+    mark: Option<u64> = .None  // the mark that asked for it
     y: f64      // the price's own height
     shown: f64  // where the label goes once none overlap
     text: str
@@ -582,6 +609,15 @@ priv fn Layout.tags(l: Layout, c: chart.Chart) -> (Vec<Tag>, f64) {
             let ground = line.label_color ?? line.color
             let ink = line.label_text_color ?? contrast(ground)
             out.push(Tag { y, shown: y, text: scale_label(scale.unlogical(line.price), mode, format), ground, ink })
+        }
+    }
+    if c.marks.len() > 0 && l.ground(c) is .Some(g) {
+        for k in 0..c.marks.len() {
+            let .Tag(t) = c.marks[k] else { continue }
+            let y = g.scale.price_y(t.price)
+            if !y.is_finite() { continue }  // one out of view still counts for the width, as a price line's label does
+            let text = if t.text.len() > 0 { t.text.clone() } else { scale_label(g.scale.unlogical(t.price), mode, format) }
+            out.push(Tag { mark: .Some(k), y, shown: y, text, ground: t.color, ink: t.ink ?? contrast(t.color) })
         }
     }
     (out, centre)
@@ -645,6 +681,17 @@ priv fn Painter.draw_tags(mut p: Painter, mut c: chart.canvas.Canvas, chart_: ch
         let middle = whole(t.shown)
         let top = middle - high / 2
         let bottom = top + high
+        if t.mark is .Some(k) {
+            let pane = l.pane()
+            let left = pane.w.to_i64()
+            if bottom > 0 && top < pane.h.to_i64() {
+                p.placed[k] = chart.mark.Placed {
+                    state: if middle == whole(t.y) { .Drawn } else { .Moved }
+                    left, top: std.num.max(top, 0), right: std.num.min(left + wide.to_i64(), l.width.to_i64())
+                    bottom: std.num.min(bottom, pane.h.to_i64())
+                }
+            }
+        }
         let ground = chart.canvas.Color { r: t.ground.r, g: t.ground.g, b: t.ground.b }
         p.path.clear()
         p.path.move_to(chart.path.at(0.0, top.to_f64()))
@@ -996,7 +1043,7 @@ priv fn Painter.run(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path
 }
 
 /// Draw one run of a line, moved right and down by `shift` once its dashes are cut.
-priv fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, dash: chart.LineStyle, shift: f32, alone: bool, over: u32) {
+fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, dash: chart.LineStyle, shift: f32, alone: bool, over: u32) {
     let (on, off) = pattern(dash)
     let wide = width.to_f32()
     if alone && on > 0 && on == off {
@@ -1110,7 +1157,7 @@ priv fn lower_time(bars: [chart.Bar], time: i64) -> u64 {
     lo
 }
 
-priv fn Painter.draw_shape(mut p: Painter, mut c: chart.canvas.Canvas, shape: chart.Shape, x: f64, y: f64, size: f64, over: u32) {
+fn Painter.draw_shape(mut p: Painter, mut c: chart.canvas.Canvas, shape: chart.Shape, x: f64, y: f64, size: f64, over: u32) {
     match shape {
         .Square => {
             let side = shape_size(size, 0.7)

@@ -198,4 +198,5 @@ pub struct Chart {
     pub options: Options = Options { }
     pub series: Vec<Series> = []
     pub view: View = .Latest
+    pub marks: Vec<chart.mark.Mark> = []  // what other packages lay over the chart
 }

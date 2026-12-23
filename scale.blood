@@ -31,6 +31,11 @@ pub fn TimeScale.x(t: TimeScale, index: i64) -> f64 {
     t.width - (t.base.to_f64() + t.offset - index.to_f64() + 0.5) * t.spacing - 1.0
 }
 
+/// The bar number at a place, rounded down.
+pub fn TimeScale.index_near(t: TimeScale, x: f64) -> i64 {
+    ((x + 1.0 - t.width) / t.spacing + t.base.to_f64() + t.offset + 0.5).floor().to_i64()
+}
+
 /// The first and last bar numbers in view, both a little generous.
 pub fn TimeScale.visible(t: TimeScale) -> (i64, i64) {
     let right = t.offset + t.base.to_f64()
@@ -116,6 +121,27 @@ pub fn civil(time: i64) -> (i64, i64, i64) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 }
     let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
     (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// A time as 2024-01-31, or as 2024-01-31 14:30:00 within a day.
+pub fn date(time: i64) -> str {
+    let (year, month, day) = civil(time)
+    let out = ""
+    out.push_i64(year)
+    out.push("-")
+    push_two(mut out, month)
+    out.push("-")
+    push_two(mut out, day)
+    let s = time - floor_div(time, 86400) * 86400
+    if s != 0 {
+        out.push(" ")
+        push_two(mut out, s / 3600)
+        out.push(":")
+        push_two(mut out, s / 60 % 60)
+        out.push(":")
+        push_two(mut out, s % 60)
+    }
+    out
 }
 
 /// The start of a day, UTC.

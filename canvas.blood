@@ -228,7 +228,7 @@ pub fn Canvas.soft_rect(mut c: Canvas, left: f64, top: f64, right: f64, bottom: 
 }
 
 @inline
-priv fn fixed(v: f64) -> i64 { ((v.to_f32() * 65536.0).to_i64()) >> 8 }
+priv fn fixed(v: f64) -> i64 { (v.to_f32() * 65536.0).to_i64() + 128 >> 8 }
 
 @inline
 priv fn part(a: i64, share: i64) -> i64 { if a == 255 { share } else { a * share >> 8 } }

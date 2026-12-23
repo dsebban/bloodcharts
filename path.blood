@@ -307,6 +307,22 @@ pub fn Path.convex(p: Path) -> bool {
     b.step_by(step) && !(b.right == 0 && b.back >= 3)
 }
 
+/// The outline as left, top, right and bottom, when it is one rectangle with level and upright sides.
+pub fn Path.rect(p: Path) -> Option<(f32, f32, f32, f32)> {
+    let n = p.pts.len()
+    if n == 5 && p.pts[4] == p.pts[0] { n = 4 }
+    if n != 4 || p.verbs.len() != p.pts.len() { return .None }
+    for i in 1..p.verbs.len() { if p.verbs[i] != .Line { return .None } }
+    let a = p.pts[0]
+    let b = p.pts[1]
+    let c = p.pts[2]
+    let d = p.pts[3]
+    let across = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x
+    let along = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y
+    if !across && !along { return .None }
+    .Some((a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y)))
+}
+
 /// A circle as four quarter arcs, from its right side round through the bottom.
 pub fn circle(mut out: Path, centre: Pt, r: f32) {
     out.move_to(spoke(1.0, 0.0, centre, r))

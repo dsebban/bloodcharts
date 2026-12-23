@@ -41,6 +41,8 @@ def bake(path):
     kerns = []
     for i, a in enumerate(CHARS):
         for j, b in enumerate(CHARS):
+            if 0x20 in (a, b):
+                continue  # Chrome shapes each word on its own, so nothing kerns with a space
             got = shape(chr(a) + chr(b))
             if len(got) != 2:
                 continue

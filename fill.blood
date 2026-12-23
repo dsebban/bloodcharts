@@ -1103,6 +1103,40 @@ pub fn Pen.fill(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path, o
     }
 }
 
+/// Skia's cut from a share to a coverage. It drops the faintest parts and fills the fullest.
+@inline
+priv fn share_of(a: f32) -> u8 {
+    let v = (a * 255.0).to_i32()
+    if v > 247 { 255 } else if v < 8 { 0 } else { v.to_u8() }
+}
+
+/// A rectangle at least three pixels wide skips the edges: each side's share is worked out once. False when it is narrower.
+priv fn Pen.fat_rect(mut p: Pen, path: chart.path.Path, bounds: Frame) -> bool {
+    let .Some((l, t, r, b)) = path.rect() else { return false }
+    l = no_less(l, bounds.left.to_f32())
+    t = no_less(t, bounds.top.to_f32())
+    r = no_more(r, bounds.right.to_f32())
+    b = no_more(b, bounds.bottom.to_f32())
+    if l >= r || t >= b { return true }
+    let left = l.floor()
+    let top = t.floor()
+    let right = r.ceil()
+    let bottom = b.ceil()
+    if right - left < 3.0 { return false }
+    let near = left + 1.0 - l
+    let far = r - (right - 1.0)
+    let last = bottom.to_i64() - 1
+    for y in top.to_i64()..last + 1 {
+        let part: f32 = if bottom - top == 1.0 { b - t } else if y == top.to_i64() { top + 1.0 - t } else if y == last { b - (bottom - 1.0) } else { 1.0 }
+        let at = p.cell(left.to_i64(), y)
+        let end = at + (right - left).to_u64() - 1
+        p.cover[at] = share_of(near * part)
+        for i in at + 1..end { p.cover[i] = share_of(part) }
+        p.cover[end] = share_of(far * part)
+    }
+    true
+}
+
 /// Gather the outline's coverage in `p.cover`, `f` wide and high. Nothing outside `bounds` counts.
 priv fn Pen.gather(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path, f: Frame, bounds: Frame) {
     let convex = path.convex()
@@ -1115,6 +1149,7 @@ priv fn Pen.gather(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path
     p.h = f.bottom - f.top
     p.cover.clear()
     p.cover.resize_u8((p.w * p.h).to_u64(), 0u8)
+    if p.fat_rect(path, bounds) { return }
     let clip = Clip {
         on: !inside, left: bounds.left.to_f32(), top: bounds.top.to_f32(), right: bounds.right.to_f32()
         bottom: bounds.bottom.to_f32(), cull: !convex

@@ -271,7 +271,7 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
             break
         }
         l.time.resize(std.f64.max(c.width.to_f64() - l.axis.to_f64(), 0.0), t)
-        if round > 0 { l.place_view(c) }
+        if round == 1 { l.place_view(c) }
         l.settle(c)
     }
     l

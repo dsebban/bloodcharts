@@ -1,0 +1,778 @@
+/// Lays a chart out and paints it, step for step as Lightweight Charts 5.1.0 does at one pixel per CSS pixel.
+namespace chart.draw
+
+/// Everything drawing can reuse from one chart to the next: the fonts, the glyphs filled so far and the work space.
+pub struct Painter {
+    regular: chart.font.Writer
+    bold: chart.font.Writer
+    pen: chart.fill.Pen
+    path: chart.path.Path
+}
+
+pub fn Painter.new(move regular: chart.font.Font, move bold: chart.font.Font) -> Painter {
+    Painter {
+        regular: chart.font.Writer.new(regular), bold: chart.font.Writer.new(bold)
+        pen: chart.fill.Pen.new(), path: chart.path.Path.new()
+    }
+}
+
+/// Why a chart can't be drawn.
+@derive(Eq)
+pub enum Unfit {
+    TooBig
+    FontSize
+    Unordered { series: u64 }      // its times must rise from bar to bar
+    NotANumber { series: u64 }
+    DashedSeries { series: u64 }   // dashes are only drawn on the grid and on level lines
+}
+
+const TICK: f64 = 5.0
+const BORDER: f64 = 1.0
+
+/// Where everything is, for one size and view.
+pub struct Layout {
+    pub time: chart.scale.TimeScale
+    pub price: chart.scale.PriceScale
+    pub axis: u32         // the price scale's width
+    pub foot: u32         // the time scale's height
+    pub marks: Vec<chart.scale.PriceMark>
+    pub labels: Vec<str>  // one for each mark
+    times: Vec<i64>
+    at: Vec<Vec<i64>>     // each bar's place among all times, by series
+}
+
+/// The pane's own size.
+pub fn Layout.pane(l: Layout, c: chart.Chart) -> chart.canvas.Area {
+    chart.canvas.Area { x: 0, y: 0, w: std.num.max(c.width.to_i64() - l.axis.to_i64(), 0).to_i32(), h: l.price.height.to_i32() }
+}
+
+priv fn check(c: chart.Chart) fails { Unfit } {
+    if c.width == 0 || c.height == 0 || c.width > chart.canvas.MAX_SIDE || c.height > chart.canvas.MAX_SIDE { fail .TooBig }
+    let size = c.options.font_size
+    if size < chart.font.MIN_SIZE || size > chart.font.MAX_SIZE { fail .FontSize }
+    for i in 0..c.series.len() {
+        let s = c.series[i]
+        for k in 0..s.bars.len() {
+            let b = s.bars[k]
+            if k > 0 && b.time <= s.bars[k - 1].time { fail .Unordered { series: i } }
+            if !(b.open + b.high + b.low + b.close).is_finite() { fail .NotANumber { series: i } }
+        }
+        if s.style is .Line { dash, .. } && dash != chart.LineStyle.Solid { fail .DashedSeries { series: i } }
+    }
+}
+
+/// Every time any series has, in order, and where each series' bars are among them.
+priv fn merge(c: chart.Chart) -> (Vec<i64>, Vec<Vec<i64>>) {
+    let times: Vec<i64> = []
+    for s in c.series {
+        for b in s.bars { times.push(b.time) }
+    }
+    if c.series.len() > 1 {
+        times.sort()
+        times.dedup()
+    }
+    let at: Vec<Vec<i64>> = []
+    for s in c.series {
+        let row: Vec<i64> = Vec.with_capacity(s.bars.len())
+        let i: u64 = 0
+        for b in s.bars {
+            while times[i] < b.time { i += 1 }
+            row.push(i.to_i64())
+        }
+        at.push(row)
+    }
+    (times, at)
+}
+
+/// The first place in `at` that isn't before `index`.
+priv fn lower(at: [i64], index: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = at.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if at[mid] < index { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The bars in view. `wide` takes one more on each side, for lines that run off the pane.
+priv fn seen(at: [i64], view: (i64, i64), wide: bool) -> (u64, u64) {
+    let from = lower(at, view.0)
+    let to = lower(at, view.1 + 1)
+    if !wide { return (from, to) }
+    let first = if from > 0 && from < at.len() { from - 1 } else { from }
+    let last = if to > 0 && to < at.len() && at[to - 1] <= view.1 { to + 1 } else { to }
+    (first, last)
+}
+
+/// What percentages count from: the close of the series' first bar in view or after it.
+priv fn first_value(s: chart.Series, at: [i64], view: (i64, i64)) -> Option<f64> {
+    let i = lower(at, view.0)
+    if i < at.len() { .Some(s.bars[i].close) } else { .None }
+}
+
+/// The library measures and centres labels as if every digit from 2 to 9 were a 0.
+priv fn even_digits(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= '2' && c <= '9' { out.push("0") } else { out.push_char(std.text.Char(c)) }
+    }
+    out
+}
+
+priv fn scale_label(v: f64, mode: chart.ScaleMode, format: (u32, f64)) -> str {
+    match mode {
+        .Percentage => {
+            let s = chart.scale.price_label(v, 2, 0.01)
+            s.push("%")
+            s
+        }
+        .IndexedTo100 => chart.scale.price_label(v, 2, 0.01)
+        _ => chart.scale.price_label(v, format.0, format.1)
+    }
+}
+
+priv fn Layout.place_view(mut l: Layout, c: chart.Chart) {
+    let o = c.options.time_scale
+    match c.view {
+        .Latest => { }
+        .Fit => {
+            if l.time.count > 0 {
+                l.time.show(0.0, l.time.count.to_f64() - 1.0 + o.right_offset, o)
+            }
+        }
+        .Bars(r) => if l.time.count > 0 { l.time.show(r.from, r.to, o) }
+    }
+}
+
+/// Fit the prices in view and choose the ticks.
+priv fn Layout.settle(mut l: Layout, c: chart.Chart) {
+    let o = c.options.price_scale
+    l.marks.clear()
+    l.labels.clear()
+    if l.time.count == 0 { return }
+    let view = l.time.visible()
+    let lo = std.f64.INFINITY
+    let hi = 0.0 - lo
+    let above: f64 = 0.0
+    let below: f64 = 0.0
+    let head: Option<(f64, i64)> = .None
+    for i in 0..c.series.len() {
+        let s = c.series[i]
+        let .Some(first) = first_value(s, l.at[i], view) else { continue }
+        let time = l.at[i][lower(l.at[i], view.0)]
+        if head is .Some(h) && h.1 <= time { } else { head = .Some((first, time)) }
+        if !s.autoscale { continue }
+        l.price.first = first
+        let (from, to) = seen(l.at[i], view, false)
+        let least = std.f64.INFINITY
+        let most = 0.0 - least
+        for b in s.bars[from..to] {
+            let (a, z) = if s.style is .Bars { .. } | .Candles { .. } { (b.low, b.high) } else { (b.close, b.close) }
+            if a < least { least = a }
+            if z < least { least = z }
+            if z > most { most = z }
+            if a > most { most = a }
+        }
+        if s.style is .Histogram { base, .. } {
+            least = std.f64.min(least, base)
+            most = std.f64.max(most, base)
+        }
+        if least > most { continue }
+        lo = std.f64.min(lo, l.price.logical(least))
+        hi = std.f64.max(hi, l.price.logical(most))
+        if s.markers.len() > 0 && s.markers_autoscale {
+            let room = shape_height(l.time.spacing) * 1.5 + shape_margin(l.time.spacing) * 2.0
+            above = std.f64.max(above, marker_room(room, s.markers, .AboveBar))
+            below = std.f64.max(below, marker_room(room, s.markers, .BelowBar))
+        }
+    }
+    let height = l.price.height
+    let top = o.margin_top * height + above
+    let bottom = o.margin_bottom * height + below
+    l.price.top = if o.inverted { bottom } else { top }
+    l.price.bottom = if o.inverted { top } else { bottom }
+    let format: (u32, f64) = if c.series.len() > 0 { (c.series[0].precision, c.series[0].min_move) } else { (2, 0.01) }
+    if lo <= hi { l.price.fit(lo, hi, 1.0 / (1.0 / format.1)) }
+    let .Some(h) = head else { return }
+    l.price.first = h.0
+    let plain = o.mode == .Normal || o.mode == .Logarithmic
+    let base = if plain { chart.scale.round(1.0 / format.1) } else { 100.0 }
+    l.price.marks(base, c.options.font_size.to_f64(), o.entire_text_only, mut l.marks)
+    for m in l.marks { l.labels.push(scale_label(m.logical, o.mode, format)) }
+}
+
+priv fn marker_room(room: f64, markers: [chart.Marker], side: chart.Position) -> f64 {
+    let inside = false
+    for m in markers {
+        if m.position == side { return room }
+        if m.position == .InBar { inside = true }
+    }
+    if inside { (room / 2.0).ceil() } else { 0.0 }
+}
+
+/// How wide the price scale wants to be for the labels it has now.
+priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer) -> u32 {
+    let o = c.options.price_scale
+    let size = c.options.font_size
+    let widest: f64 = 0.0
+    let texts: Vec<str> = []
+    if l.labels.len() > 0 {
+        texts.push(l.labels[0].clone())
+        texts.push(l.labels[l.labels.len() - 1].clone())
+    }
+    if l.time.count > 0 && c.options.crosshair_labels && c.series.len() > 0 {
+        let format = (c.series[0].precision, c.series[0].min_move)
+        let a = l.price.logical_at(1.0)
+        let b = l.price.logical_at(l.price.height - 2.0)
+        let first = l.price.first
+        // The library rounds the prices themselves, so percentages go to prices and back.
+        let low = l.price.unlogical(std.f64.min(l.price.price_of(a), l.price.price_of(b)).floor() + 0.11111111111111)
+        let high = l.price.unlogical(std.f64.max(l.price.price_of(a), l.price.price_of(b)).ceil() - 0.11111111111111)
+        texts.push(scale_label(low, o.mode, format))
+        texts.push(scale_label(high, o.mode, format))
+    }
+    for t in texts { widest = std.f64.max(widest, w.width(even_digits(t), size)) }
+    if widest == 0.0 { widest = 34.0 }
+    let pad = size.to_f64() / 12.0 * TICK
+    let wide = (BORDER + TICK + pad + pad + 5.0 + widest).ceil()
+    even_up(std.f64.max(wide, o.minimum_width))
+}
+
+priv fn even_up(v: f64) -> u32 {
+    let n = v.ceil().to_u32()
+    n + n % 2
+}
+
+/// Work out where everything goes.
+pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } {
+    check(c)?
+    let o = c.options
+    let t = o.time_scale
+    let size = o.font_size.to_f64()
+    let foot: u32 = if t.visible {
+        even_up(std.f64.max((BORDER + TICK + size + size / 4.0 * 2.0 + size / 3.0).ceil(), t.minimum_height))
+    } else { 0 }
+    let height = std.f64.max(c.height.to_f64() - foot.to_f64(), 2.0)
+    let (times, at) = merge(c)
+    let count = times.len()
+    let l = Layout {
+        time: chart.scale.TimeScale { width: 0.0, spacing: t.bar_spacing, offset: t.right_offset, count, base: count.to_i64() - 1 }
+        price: chart.scale.PriceScale { height, mode: o.price_scale.mode, inverted: o.price_scale.inverted }
+        axis: 0, foot, marks: [], labels: [], times, at
+    }
+    // The library draws an empty chart first, then the bars as they come, then the view, and lets the scale grow once more.
+    for round in 0..3 {
+        if o.price_scale.visible {
+            let axis = l.axis_width(c, mut p.regular)
+            if round == 2 && axis <= l.axis { break }
+            l.axis = axis
+        } else if round == 2 {
+            break
+        }
+        l.time.resize(std.f64.max(c.width.to_f64() - l.axis.to_f64(), 0.0), t)
+        if round > 0 { l.place_view(c) }
+        l.settle(c)
+    }
+    l
+}
+
+/// Draw the chart. The picture is opaque unless the background isn't.
+pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails { Unfit } {
+    let l = p.layout(c)?
+    let out = chart.canvas.Canvas.new(c.width, c.height)
+    let o = c.options
+    out.rect(0, 0, c.width.to_i64(), c.height.to_i64(), o.background.premultiplied())
+    let whole = out.area
+    let pane = l.pane(c)
+    let marks = l.time_marks(o)
+    out.enter(clipped(pane, whole))
+    draw_grid(mut out, l, marks, o)
+    for i in 0..c.series.len() { p.draw_series(mut out, c, l, i) }
+    if o.price_scale.visible {
+        out.enter(clipped(chart.canvas.Area { x: pane.w, y: 0, w: l.axis.to_i32(), h: pane.h }, whole))
+        p.draw_prices(mut out, l, o)
+    }
+    if t_visible(o) {
+        out.enter(clipped(chart.canvas.Area { x: 0, y: pane.h, w: pane.w, h: l.foot.to_i32() }, whole))
+        p.draw_times(mut out, l, marks, o)
+        if o.price_scale.visible && o.time_scale.border_visible && o.price_scale.border_visible {
+            out.enter(clipped(chart.canvas.Area { x: pane.w, y: pane.h, w: l.axis.to_i32(), h: l.foot.to_i32() }, whole))
+            out.rect(0, 0, 1, 1, o.time_scale.border_color.premultiplied())
+        }
+    }
+    out.enter(whole)
+    out
+}
+
+@inline
+priv fn t_visible(o: chart.Options) -> bool { o.time_scale.visible }
+
+/// The part of an area that is on the picture. A picture too small for its scales loses their far ends.
+priv fn clipped(a: chart.canvas.Area, whole: chart.canvas.Area) -> chart.canvas.Area {
+    let x = std.num.min(a.x, whole.w)
+    let y = std.num.min(a.y, whole.h)
+    chart.canvas.Area { x, y, w: std.num.min(a.w, whole.w - x), h: std.num.min(a.h, whole.h - y) }
+}
+
+priv fn Layout.time_marks(l: Layout, o: chart.Options) -> Vec<chart.scale.TimeMark> {
+    if l.time.count == 0 { return [] }
+    let room = (o.font_size.to_f64() + 4.0) * 5.0
+    let all = chart.scale.time_marks(chart.scale.weights(l.times), (room / l.time.spacing).ceil().to_i64())
+    let (from, to) = l.time.visible()
+    [m for m in all if m.index >= from && m.index <= to]
+}
+
+// ---- grid and scales ----
+
+/// How long a dash is and where the next one starts, in line widths. A solid line has neither.
+priv fn dashes(s: chart.LineStyle) -> (i64, i64) {
+    match s {
+        .Solid => (0, 0)
+        .Dotted => (1, 2)
+        .Dashed => (2, 4)
+        .LargeDashed => (6, 12)
+        .SparseDotted => (1, 5)
+    }
+}
+
+/// A line along the pixels from `from` to `to`, its middle at `at`. The grid shifts its lines half a pixel along as well.
+priv fn straight(mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, width: i64, upright: bool, shift: f64, dash: chart.LineStyle, over: u32) {
+    let side = at - width / 2
+    let (on, step) = dashes(dash)
+    if on == 0 && width == 1 {
+        let x = at.to_f64() + 0.5
+        let ends = if upright { [chart.path.at(x, from.to_f64() + shift), chart.path.at(x, to.to_f64() + shift)] } else {
+            [chart.path.at(from.to_f64() + shift, x), chart.path.at(to.to_f64() + shift, x)]
+        }
+        chart.hair.draw(mut c, ends, over)
+        return
+    }
+    if on == 0 {
+        if upright { c.rect(side, from, width, to - from, over) } else { c.rect(from, side, to - from, width, over) }
+        return
+    }
+    let x = from
+    while x < to {
+        let n = std.num.min(on * width, to - x)
+        if upright { c.rect(side, x, width, n, over) } else { c.rect(x, side, n, width, over) }
+        x += step * width
+    }
+}
+
+priv fn draw_grid(mut c: chart.canvas.Canvas, l: Layout, marks: [chart.scale.TimeMark], o: chart.Options) {
+    let w = c.area.w.to_i64()
+    let h = c.area.h.to_i64()
+    if o.vert_lines.visible {
+        let over = o.vert_lines.color.premultiplied()
+        for m in marks { straight(mut c, whole(l.time.x(m.index)), -1, h + 1, 1, true, 0.5, o.vert_lines.style, over) }
+    }
+    if o.horz_lines.visible {
+        let over = o.horz_lines.color.premultiplied()
+        for m in l.marks { straight(mut c, whole(m.y), -1, w + 1, 1, false, 0.5, o.horz_lines.style, over) }
+    }
+}
+
+/// A coordinate's pixel.
+@inline
+priv fn whole(v: f64) -> i64 { chart.scale.round(v).to_i64() }
+
+priv fn Painter.draw_prices(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout, o: chart.Options) {
+    let s = o.price_scale
+    let over = s.border_color.premultiplied()
+    if s.border_visible {
+        c.rect(0, 0, 1, c.area.h.to_i64(), over)
+        if s.ticks_visible {
+            for m in l.marks { c.rect(0, whole(m.y), 5, 1, over) }
+        }
+    }
+    let x = chart.scale.round(TICK + o.font_size.to_f64() / 12.0 * TICK)
+    for i in 0..l.marks.len() {
+        let lean = p.regular.lean(even_digits(l.labels[i]), o.font_size)
+        p.regular.write(mut c, l.labels[i], x, l.marks[i].y + lean, o.font_size, o.text_color)
+    }
+}
+
+priv fn Painter.draw_times(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout, marks: [chart.scale.TimeMark], o: chart.Options) {
+    let s = o.time_scale
+    let over = s.border_color.premultiplied()
+    if s.border_visible {
+        c.rect(0, 0, c.area.w.to_i64(), 1, over)
+        if s.ticks_visible {
+            for m in marks { c.rect(whole(l.time.x(m.index)), 0, 1, 5, over) }
+        }
+    }
+    let heaviest: u32 = 0
+    for m in marks { heaviest = std.num.max(heaviest, m.weight) }
+    if heaviest > chart.scale.HOUR && heaviest < chart.scale.DAY { heaviest = chart.scale.HOUR }
+    let size = o.font_size
+    let y = BORDER + TICK + size.to_f64() / 4.0 + size.to_f64() / 2.0
+    for loud in [false, true] {
+        for m in marks {
+            if (m.weight >= heaviest) != loud { continue }
+            let text = chart.scale.time_label(l.times[m.index.to_u64()], m.weight, s)
+            let x = l.time.x(m.index)
+            if loud && s.bold_labels {
+                let wide = p.bold.width(text, size)
+                p.bold.write(mut c, text, x - wide / 2.0, y, size, o.text_color)
+            } else {
+                let wide = p.regular.width(text, size)
+                p.regular.write(mut c, text, x - wide / 2.0, y, size, o.text_color)
+            }
+        }
+    }
+}
+
+// ---- series ----
+
+const BASE_LINE: chart.canvas.Color = chart.canvas.Color { r: 0xb2, g: 0xb5, b: 0xbe }
+
+priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: chart.Chart, l: Layout, i: u64) {
+    let s = chart_.series[i]
+    let at = l.at[i]
+    if l.time.count == 0 { return }
+    let view = l.time.visible()
+    let .Some(first) = first_value(s, at, view) else { return }
+    let scale = l.price
+    scale.first = first
+    let w = c.area.w.to_i64()
+    if scale.mode == .Percentage || scale.mode == .IndexedTo100 {
+        level(mut c, whole(scale.price_y(first)), w, 1, .Solid, BASE_LINE.premultiplied())
+    }
+    match s.style {
+        .Bars { colors, open_visible, thin } => {
+            let (from, to) = seen(at, view, false)
+            draw_bars(mut c, l.time, scale, s.bars[from..to], at[from..to], colors, open_visible, thin)
+        }
+        .Candles { body, border, wick, border_visible, wick_visible } => {
+            let (from, to) = seen(at, view, false)
+            let look = Look { body, border, wick, border_visible, wick_visible }
+            draw_candles(mut c, l.time, scale, s.bars[from..to], at[from..to], look)
+        }
+        .Histogram { color, base } => {
+            let (from, to) = seen(at, view, true)
+            draw_columns(mut c, l.time, scale, s.bars[from..to], at[from..to], color, whole(scale.price_y(base)))
+        }
+        .Line { color, width, shape, .. } => {
+            let (from, to) = seen(at, view, true)
+            p.draw_line(mut c, l.time, scale, s.bars[from..to], at[from..to], color, width, shape)
+        }
+    }
+    for line in s.price_lines {
+        level(mut c, whole(scale.price_y(line.price)), w, line.width.to_i64(), line.dash, line.color.premultiplied())
+    }
+    p.draw_markers(mut c, l, scale, s, at, chart_.options.font_size, view)
+}
+
+priv fn level(mut c: chart.canvas.Canvas, y: i64, w: i64, width: i64, dash: chart.LineStyle, over: u32) {
+    if y < 0 || y > c.area.h.to_i64() { return }
+    straight(mut c, y, 0, w, width, false, 0.0, dash, over)
+}
+
+priv fn draw_bars(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: chart.scale.PriceScale, bars: [chart.Bar], at: [i64],
+    colors: chart.Colors, open_visible: bool, thin: bool) {
+    let wide = std.num.max(1, (t.spacing * 0.3).floor().floor().to_i64())
+    if wide >= 2 && wide % 2 == 0 { wide -= 1 }
+    let stem = if thin { 1 } else { wide }
+    let half = stem / 2
+    let side = (wide.to_f64() * 1.5).ceil().to_i64()
+    let sides = t.spacing >= 1.0
+    let factor = p.factor()
+    let up = colors.up.premultiplied()
+    let down = colors.down.premultiplied()
+    for i in 0..bars.len() {
+        let b = bars[i]
+        let over = if b.color is .Some(own) { own.premultiplied() } else if b.open <= b.close { up } else { down }
+        let middle = whole(t.x(at[i]))
+        let left = middle - half
+        let high = p.y(b.high, factor)
+        let low = p.y(b.low, factor)
+        let top = whole(std.f64.min(high, low)) - half
+        let tall = std.num.max(whole(std.f64.max(high, low)) + half - top, stem)
+        c.rect(left, top, stem, tall, over)
+        if !sides { continue }
+        if open_visible {
+            let y = std.num.min(std.num.max(top, whole(p.y(b.open, factor)) - half), top + tall - stem)
+            c.rect(middle - side, y, side - half, stem, over)
+        }
+        let y = std.num.min(std.num.max(top, whole(p.y(b.close, factor)) - half), top + tall - stem)
+        c.rect(left + stem, y, middle + side - (left + stem - 1), stem, over)
+    }
+}
+
+@inline
+priv fn pick(two: chart.Colors, b: chart.Bar) -> u32 { (if b.open <= b.close { two.up } else { two.down }).premultiplied() }
+
+@derive(Copy)
+priv struct Look {
+    body: chart.Colors
+    border: chart.Colors
+    wick: chart.Colors
+    border_visible: bool
+    wick_visible: bool
+}
+
+priv fn candle_width(spacing: f64) -> i64 {
+    if spacing >= 2.5 && spacing <= 4.0 { return 3 }
+    let part = 1.0 - 0.2 * (std.f64.max(4.0, spacing) - 4.0).atan() / (std.f64.PI * 0.5)
+    std.num.max(1, std.num.min((spacing * part).floor(), spacing.floor()).to_i64())
+}
+
+priv fn draw_candles(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: chart.scale.PriceScale, bars: [chart.Bar], at: [i64], look: Look) {
+    let wide = candle_width(t.spacing)
+    if wide >= 2 && wide % 2 == 0 { wide -= 1 }
+    let half = wide / 2
+    let factor = p.factor()
+    if look.wick_visible {
+        for i in 0..bars.len() {
+            let b = bars[i]
+            let x = whole(t.x(at[i]))
+            let open = p.y(b.open, factor)
+            let close = p.y(b.close, factor)
+            let top = whole(std.f64.min(open, close))
+            let bottom = whole(std.f64.max(open, close))
+            let high = whole(p.y(b.high, factor))
+            let over = pick(look.wick, b)
+            box(mut c, x, high, top - high, over)
+            box(mut c, x, bottom + 1, whole(p.y(b.low, factor)) - bottom, over)
+        }
+    }
+    for pass in [look.border_visible, false] {
+        // Borders first, all of them, then the bodies inside.
+        if !pass && look.border_visible && wide <= 2 { continue }
+        let edge: i64 = -1_000_000_000
+        for i in 0..bars.len() {
+            let b = bars[i]
+            let left = whole(t.x(at[i])) - half
+            let right = left + wide - 1
+            let open = p.y(b.open, factor)
+            let close = p.y(b.close, factor)
+            let top = whole(std.f64.min(open, close))
+            let bottom = whole(std.f64.max(open, close))
+            if pass {
+                let over = pick(look.border, b)
+                left = std.num.min(std.num.max(edge + 1, left), right)
+                edge = right
+                let w = right - left + 1
+                let h = bottom - top + 1
+                if t.spacing > 2.0 {
+                    c.rect(left + 1, top, w - 2, 1, over)
+                    c.rect(left + 1, bottom, w - 2, 1, over)
+                    c.rect(left, top, 1, h, over)
+                    c.rect(right, top, 1, h, over)
+                } else {
+                    c.rect(left, top, w, h, over)
+                }
+            } else {
+                let inset = if look.border_visible { 1 } else { 0 }
+                let over = if b.color is .Some(own) { own.premultiplied() } else { pick(look.body, b) }
+                c.rect(left + inset, top + inset, wide - 2 * inset, bottom - top + 1 - 2 * inset, over)
+            }
+        }
+        if !look.border_visible { break }
+    }
+}
+
+/// A canvas rectangle of negative height reaches up instead of down.
+priv fn box(mut c: chart.canvas.Canvas, x: i64, y: i64, h: i64, over: u32) {
+    if h < 0 { c.rect(x, y + h, 1, 0 - h, over) } else { c.rect(x, y, 1, h, over) }
+}
+
+@derive(Copy)
+priv struct Column {
+    left: i64
+    right: i64
+    middle: i64
+    late: bool  // rounding moved it right
+}
+
+priv fn draw_columns(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: chart.scale.PriceScale, bars: [chart.Bar], at: [i64],
+    color: chart.canvas.Color, base: i64) {
+    let gap: i64 = if t.spacing.ceil() <= 1.0 { 0 } else { 1 }
+    let wide = whole(t.spacing) - gap
+    let cols: Vec<Column> = Vec.with_capacity(bars.len())
+    for i in 0..bars.len() {
+        let x = t.x(at[i])
+        let middle = whole(x)
+        let odd = wide % 2 != 0
+        let half = if odd { (wide - 1) / 2 } else { wide / 2 }
+        cols.push(Column { left: middle - half, right: middle + half - (if odd { 0 } else { 1 }), middle, late: middle.to_f64() > x })
+    }
+    for i in 1..cols.len() {
+        if at[i] != at[i - 1] + 1 || cols[i].left - cols[i - 1].right == gap + 1 { continue }
+        if cols[i - 1].late { cols[i - 1].right = cols[i].left - gap - 1 } else { cols[i].left = cols[i - 1].right + gap + 1 }
+    }
+    let least = t.spacing.ceil().to_i64()
+    for col in mut cols {
+        if col.right < col.left { col.right = col.left }
+        least = std.num.min(least, col.right - col.left + 1)
+    }
+    let factor = p.factor()
+    let usual = color.premultiplied()
+    for i in 0..cols.len() {
+        let col = cols[i]
+        if gap > 0 && least < 4 && col.right - col.left + 1 > least {
+            if col.late { col.right -= 1 } else { col.left += 1 }
+        }
+        let y = whole(p.y(bars[i].close, factor))
+        let top = std.num.min(y, base)
+        let bottom = std.num.max(y, base) + 1
+        let over = if bars[i].color is .Some(own) { own.premultiplied() } else { usual }
+        c.rect(col.left, top, col.right - col.left + 1, bottom - top, over)
+    }
+}
+
+priv fn Painter.draw_line(mut p: Painter, mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, scale: chart.scale.PriceScale, bars: [chart.Bar],
+    at: [i64], color: chart.canvas.Color, width: u32, shape: chart.LineType) {
+    if bars.len() == 0 { return }
+    let factor = scale.factor()
+    let pts: Vec<chart.path.Pt> = Vec.with_capacity(bars.len() * 2)
+    if bars.len() == 1 {
+        let x = t.x(at[0])
+        let y = scale.y(bars[0].close, factor)
+        pts.push(chart.path.at(x - t.spacing / 2.0, y))
+        pts.push(chart.path.at(x + t.spacing / 2.0, y))
+        p.ink(mut c, pts, width, (bars[0].color ?? color).premultiplied())
+        return
+    }
+    let now = bars[0].color ?? color
+    let before = scale.y(bars[0].close, factor)
+    pts.push(chart.path.at(t.x(at[0]), before))
+    for i in 1..bars.len() {
+        let x = t.x(at[i])
+        let y = scale.y(bars[i].close, factor)
+        let next = bars[i].color ?? color
+        pts.push(chart.path.at(x, if shape == .WithSteps { before } else { y }))
+        if next != now {
+            p.ink(mut c, pts, width, now.premultiplied())
+            now = next
+            let last = pts[pts.len() - 1]
+            pts.clear()
+            pts.push(last)
+        }
+        if shape == .WithSteps { pts.push(chart.path.at(x, y)) }
+        before = y
+    }
+    if pts.len() > 1 { p.ink(mut c, pts, width, now.premultiplied()) }
+}
+
+/// Draw one run of a line.
+priv fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, over: u32) {
+    if width == 1 {
+        chart.hair.draw(mut c, pts, over)
+        return
+    }
+    p.path.clear()
+    chart.path.stroke(mut p.path, pts, width.to_f32())
+    p.pen.fill(mut c, p.path, over)
+}
+
+// ---- markers ----
+
+priv fn shape_size(spacing: f64, part: f64) -> f64 { chart.scale.odd(std.f64.min(std.f64.max(spacing, 12.0), 30.0) * part) }
+
+priv fn shape_height(spacing: f64) -> f64 { chart.scale.even(shape_size(spacing, 1.0)) }
+
+priv fn shape_margin(spacing: f64) -> f64 { std.f64.max(shape_size(spacing, 0.1), 3.0) }
+
+priv fn Painter.draw_markers(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout, scale: chart.scale.PriceScale, s: chart.Series, at: [i64],
+    size: u32, view: (i64, i64)) {
+    if s.bars.len() == 0 { return }
+    let margin = shape_margin(l.time.spacing)
+    let above = margin
+    let below = margin
+    let was: i64 = -1
+    let tall = size.to_f64()
+    for m in s.markers {
+        // A marker between bars goes to the one before; one ahead of them all goes to the first.
+        let i = lower_time(s.bars, m.time + 1)
+        i = if i == 0 { 0 } else { i - 1 }
+        let index = at[i]
+        if index != was {
+            above = margin
+            below = margin
+            was = index
+        }
+        if index < view.0 - 1 || index > view.1 + 1 { continue }
+        let bar = s.bars[i]
+        let free = m.position is .AtPriceTop | .AtPriceBottom | .AtPriceMiddle
+        let over_bar = m.position is .AboveBar | .AtPriceTop
+        let under_bar = m.position is .BelowBar | .AtPriceBottom
+        let price = if free {
+            m.price
+        } else if m.position == .InBar {
+            bar.close
+        } else if over_bar != scale.inverted {
+            bar.high
+        } else {
+            bar.low
+        }
+        let shape = shape_height(l.time.spacing) * std.f64.max(m.size, 0.0)
+        let half = shape / 2.0
+        let y = scale.price_y(price)
+        let text_y: f64 = 0.0
+        let line = tall * (0.5 + 0.1)
+        let texted = m.text.len() > 0
+        if over_bar {
+            y = y - half - (if free { 0.0 } else { above })
+            text_y = y - half - line
+            if texted { above += tall * (1.0 + 2.0 * 0.1) }
+            if !free { above += shape + margin }
+        } else if under_bar {
+            y = y + half + (if free { 0.0 } else { below })
+            text_y = y + half + margin + line
+            if texted { below += tall * (1.0 + 2.0 * 0.1) }
+            if !free { below += shape + margin }
+        } else {
+            text_y = y + half + margin + line
+        }
+        let x = l.time.x(index)
+        if texted {
+            let wide = p.regular.width(even_digits(m.text), size)
+            p.regular.write(mut c, m.text, x - wide / 2.0, text_y, size, m.color)
+        }
+        if shape > 0.0 { p.draw_shape(mut c, m.shape, whole(x).to_f64() + 0.5, y, shape, m.color.premultiplied()) }
+    }
+}
+
+priv fn lower_time(bars: [chart.Bar], time: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = bars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if bars[mid].time < time { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Painter.draw_shape(mut p: Painter, mut c: chart.canvas.Canvas, shape: chart.Shape, x: f64, y: f64, size: f64, over: u32) {
+    match shape {
+        .Square => {
+            let side = shape_size(size, 0.7)
+            let half = (side - 1.0) / 2.0
+            c.soft_rect(x - half, y - half, x - half + side, y - half + side, over)
+        }
+        .Circle => {
+            let r = (shape_size(size, 0.8) - 1.0) / 2.0
+            p.path.clear()
+            chart.path.circle(mut p.path, chart.path.at(x, y), r.to_f32())
+            p.pen.fill(mut c, p.path, over)
+        }
+        _ => {
+            let up = shape == .ArrowUp
+            let half = (shape_size(size, 1.0) - 1.0) / 2.0
+            let thin = (chart.scale.odd(size / 2.0) - 1.0) / 2.0
+            let tip = if up { y - half } else { y + half }
+            let tail = if up { y + half } else { y - half }
+            p.path.clear()
+            p.path.move_to(chart.path.at(x - half, y))
+            p.path.line_to(chart.path.at(x, tip))
+            p.path.line_to(chart.path.at(x + half, y))
+            p.path.line_to(chart.path.at(x + thin, y))
+            p.path.line_to(chart.path.at(x + thin, tail))
+            p.path.line_to(chart.path.at(x - thin, tail))
+            p.path.line_to(chart.path.at(x - thin, y))
+            p.pen.fill(mut c, p.path, over)
+        }
+    }
+}

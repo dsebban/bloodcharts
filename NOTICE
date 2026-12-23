@@ -1,0 +1,14 @@
+bloodcharts
+Copyright 2026 the bloodcharts authors
+
+This package is a derivative work of TradingView Lightweight Charts™ 5.1.0,
+ported to Blood and changed. It carries that project's notice:
+
+TradingView Lightweight Charts™
+Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/
+
+It also ports parts of Skia's rasteriser (Copyright (c) 2011 Google Inc.,
+BSD licence in licenses/Skia.txt), and includes the Roboto 2.138 fonts and glyph
+outlines made from them (Apache License 2.0, licenses/Roboto.txt).
+
+bloodcharts is not made, endorsed or supported by TradingView or Google.

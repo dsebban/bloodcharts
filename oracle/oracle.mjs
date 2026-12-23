@@ -1,0 +1,131 @@
+// Draws chart cases with Lightweight Charts 5.1.0 in headless Chrome and saves the screenshots.
+//   node oracle/oracle.mjs OUT_DIR CASE.json...
+// Each case holds plain Lightweight Charts options; see cases/README.md for the few extra keys.
+import {spawn} from 'node:child_process'
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
+import {homedir, tmpdir} from 'node:os'
+import {basename, dirname, join, resolve} from 'node:path'
+import {fileURLToPath} from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const lib = readFileSync(join(here, 'lightweight-charts.standalone.production.js'), 'utf8')
+const chromePath = [process.env.CHROME, join(homedir(), '.agent-browser/browsers/chrome-159.0.8154.112/chrome'),
+  '/usr/bin/google-chrome', '/usr/bin/chromium'].find(p => p && existsSync(p))
+if (!chromePath) throw new Error('no Chrome found; set CHROME')
+
+export const FLAGS = ['--headless=new', '--no-sandbox', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=1']
+
+/** Runs in the page: builds the chart, forces a synchronous paint and returns what it measured. */
+async function draw(doc) {
+  const L = LightweightCharts
+  for (const f of doc.fonts) {
+    const face = new FontFace('Chart', `url(data:font/ttf;base64,${f.data})`, {weight: f.weight})
+    document.fonts.add(await face.load())
+  }
+  const build = () => {
+    const box = document.getElementById('c')
+    box.replaceChildren()
+    box.style.width = doc.width + 'px'; box.style.height = doc.height + 'px'
+    const options = structuredClone(doc.options ?? {})
+    options.layout = {attributionLogo: false, fontFamily: 'Chart', ...options.layout}
+    const start = performance.now()
+    const chart = L.createChart(box, {width: doc.width, height: doc.height, ...options})
+    const types = {bar: L.BarSeries, candlestick: L.CandlestickSeries, line: L.LineSeries, area: L.AreaSeries,
+      histogram: L.HistogramSeries, baseline: L.BaselineSeries}
+    const made = doc.series.map(s => {
+      const o = {...s.options}
+      if (s.autoscale === false) o.autoscaleInfoProvider = () => null
+      const series = chart.addSeries(types[s.type], o)
+      series.setData(s.data)
+      for (const l of s.priceLines ?? []) series.createPriceLine(l)
+      if (s.markers) L.createSeriesMarkers(series, s.markers, s.markersOptions ?? {})
+      return series
+    })
+    if (doc.visible) chart.timeScale().setVisibleLogicalRange(doc.visible)
+    if (doc.fit) chart.timeScale().fitContent()
+    chart.takeScreenshot() // paints at once instead of on the next frame
+    return {chart, made, ms: performance.now() - start}
+  }
+  let last = build()
+  const times = [last.ms]
+  for (let i = 1; i < (doc.repeat ?? 1); i++) { last.chart.remove(); last = build(); times.push(last.ms) }
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+  const {chart, made} = last
+  const t = chart.timeScale(), geometry = {timeWidth: t.width(), timeHeight: t.height(), barSpacing: t.options().barSpacing,
+    range: t.getVisibleLogicalRange(), priceScaleWidth: chart.priceScale('right').width(),
+    series: made.map((s, i) => doc.series[i].data.slice(0, 400).map(d => [t.timeToCoordinate(d.time), s.priceToCoordinate(d.close ?? d.value)]))}
+  return {geometry, times}
+}
+
+export class Browser {
+  static async open(flags = FLAGS) {
+    const b = new Browser()
+    b.dir = mkdtempSync(join(tmpdir(), 'oracle-'))
+    b.proc = spawn(chromePath, [...flags, '--remote-debugging-port=0', `--user-data-dir=${b.dir}`, 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']})
+    const url = await new Promise((ok, bad) => {
+      let text = ''
+      b.proc.stderr.on('data', d => { text += d; const m = /ws:\/\/\S+/.exec(text); if (m) ok(m[0]) })
+      b.proc.on('exit', () => bad(new Error('Chrome exited: ' + text)))
+    })
+    b.ws = new WebSocket(url)
+    b.waiting = new Map(); b.next = 1
+    b.ws.onmessage = m => {
+      const d = JSON.parse(m.data)
+      if (!d.id) return
+      const [ok, bad] = b.waiting.get(d.id); b.waiting.delete(d.id)
+      d.error ? bad(new Error(JSON.stringify(d.error))) : ok(d.result)
+    }
+    await new Promise(r => { b.ws.onopen = r })
+    return b
+  }
+  call(method, params = {}, sessionId = this.session) {
+    const id = this.next++
+    return new Promise((ok, bad) => { this.waiting.set(id, [ok, bad]); this.ws.send(JSON.stringify({id, method, params, sessionId})) })
+  }
+  async evaluate(expression) {
+    const r = await this.call('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true})
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
+    return r.result.value
+  }
+  async page(width, height) {
+    this.session = undefined
+    const {targetId} = await this.call('Target.createTarget', {url: 'about:blank'})
+    this.session = (await this.call('Target.attachToTarget', {targetId, flatten: true})).sessionId
+    this.target = targetId
+    await this.call('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: false})
+    await this.evaluate(`document.documentElement.innerHTML = '<head><style>html,body{margin:0;background:#fff}#c{position:absolute;left:0;top:0;overflow:hidden}</style></head><body><div id="c"></div></body>'`)
+    await this.evaluate(lib + ';0')
+  }
+  async closePage() { const t = this.target, s = this.session; this.session = undefined; await this.call('Target.closeTarget', {targetId: t}); void s }
+  async shot() { return Buffer.from((await this.call('Page.captureScreenshot', {format: 'png'})).data, 'base64') }
+  close() { this.ws.close(); return new Promise(r => { this.proc.on('exit', () => { rmSync(this.dir, {recursive: true, force: true, maxRetries: 5}); r() }); this.proc.kill() }) }
+}
+
+export function load(path) {
+  const doc = JSON.parse(readFileSync(path, 'utf8'))
+  const root = resolve(here, '..')
+  const font = doc.font ?? {regular: 'fonts/Roboto-Regular.ttf', bold: 'fonts/Roboto-Bold.ttf'}
+  doc.fonts = [['400', font.regular], ['700', font.bold]].map(([weight, p]) => ({weight, data: readFileSync(resolve(root, p)).toString('base64')}))
+  return doc
+}
+
+export async function render(browser, doc) {
+  await browser.page(doc.width, doc.height)
+  const info = await browser.evaluate(`(${draw})(${JSON.stringify(doc)})`)
+  const png = await browser.shot()
+  await browser.closePage()
+  return {png, info}
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [out, ...paths] = process.argv.slice(2)
+  mkdirSync(out, {recursive: true})
+  const browser = await Browser.open()
+  for (const p of paths) {
+    const id = basename(p, '.json')
+    const {png, info} = await render(browser, load(p))
+    writeFileSync(join(out, `${id}.png`), png)
+    writeFileSync(join(out, `${id}.json`), JSON.stringify(info))
+  }
+  await browser.close()
+}

@@ -1,0 +1,10 @@
+/// Draws the picture TradingView's Lightweight Charts 5.1.0 draws in Chrome, without a browser.
+Package {
+    name: "bloodcharts"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "chart.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [Dep { name: "image", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,343 @@
+/// Outlines and strokes, in the 32-bit floats and the order of operations Skia uses, so both land on the same edges.
+namespace chart.path
+
+@derive(Copy, Eq)
+pub struct Pt {
+    pub x: f32
+    pub y: f32
+}
+
+@inline
+pub fn at(x: f64, y: f64) -> Pt { Pt { x: x.to_f32(), y: y.to_f32() } }
+
+@inline
+priv fn Pt.plus(a: Pt, b: Pt) -> Pt { Pt { x: a.x + b.x, y: a.y + b.y } }
+
+@inline
+priv fn Pt.minus(a: Pt, b: Pt) -> Pt { Pt { x: a.x - b.x, y: a.y - b.y } }
+
+@inline
+priv fn Pt.times(a: Pt, k: f32) -> Pt { Pt { x: a.x * k, y: a.y * k } }
+
+@inline
+priv fn Pt.negated(a: Pt) -> Pt { Pt { x: 0.0 - a.x, y: 0.0 - a.y } }
+
+@inline
+priv fn dot(a: Pt, b: Pt) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline
+priv fn cross(a: Pt, b: Pt) -> f32 { a.x * b.y - a.y * b.x }
+
+/// The vector with this length, or `.None` when it has no direction.
+priv fn with_length(v: Pt, length: f32) -> Option<Pt> {
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    let k = length.to_f64() / (x * x + y * y).sqrt()
+    let out = Pt { x: (x * k).to_f32(), y: (y * k).to_f32() }
+    let sum = out.x * 0.0 + out.y * 0.0
+    if sum != 0.0 || (out.x == 0.0 && out.y == 0.0) { return .None }
+    .Some(out)
+}
+
+@derive(Copy, Eq)
+pub enum Verb {
+    Move
+    Line
+    Quad
+    Conic
+}
+
+/// A list of contours. Filling closes every one of them.
+pub struct Path {
+    pub verbs: Vec<Verb>
+    pub pts: Vec<Pt>
+    pub weights: Vec<f32>  // one for each conic
+}
+
+pub fn Path.new() -> Path { Path { verbs: [], pts: [], weights: [] } }
+
+pub fn Path.clear(mut p: Path) {
+    p.verbs.clear()
+    p.pts.clear()
+    p.weights.clear()
+}
+
+pub fn Path.move_to(mut p: Path, a: Pt) {
+    p.verbs.push(.Move)
+    p.pts.push(a)
+}
+
+pub fn Path.line_to(mut p: Path, a: Pt) {
+    p.verbs.push(.Line)
+    p.pts.push(a)
+}
+
+pub fn Path.quad_to(mut p: Path, c: Pt, a: Pt) {
+    p.verbs.push(.Quad)
+    p.pts.push(c)
+    p.pts.push(a)
+}
+
+pub fn Path.conic_to(mut p: Path, c: Pt, a: Pt, w: f32) {
+    p.verbs.push(.Conic)
+    p.pts.push(c)
+    p.pts.push(a)
+    p.weights.push(w)
+}
+
+/// Left, top, right and bottom over every point, control points too.
+pub fn Path.bounds(p: Path) -> (f32, f32, f32, f32) {
+    if p.pts.len() == 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let first = p.pts[0]
+    let left = first.x
+    let right = first.x
+    let top = first.y
+    let bottom = first.y
+    for q in p.pts {
+        if q.x < left { left = q.x }
+        if q.x > right { right = q.x }
+        if q.y < top { top = q.y }
+        if q.y > bottom { bottom = q.y }
+    }
+    (left, top, right, bottom)
+}
+
+/// The contour of `other` walked backwards from its last point, which is where this path already is.
+priv fn Path.add_reversed(mut p: Path, other: Path) {
+    let i = other.pts.len()
+    let w = other.weights.len()
+    let v = other.verbs.len()
+    while v > 0 {
+        v -= 1
+        match other.verbs[v] {
+            .Move => return
+            .Line => {
+                i -= 1
+                p.line_to(other.pts[i - 1])
+            }
+            .Quad => {
+                i -= 2
+                p.quad_to(other.pts[i], other.pts[i - 1])
+            }
+            .Conic => {
+                i -= 2
+                w -= 1
+                p.conic_to(other.pts[i], other.pts[i - 1], other.weights[w])
+            }
+        }
+    }
+}
+
+const NEARLY_ZERO: f32 = 0.000244140625
+const ROOT_HALF: f32 = 0.70710678118
+
+/// Adds the arc from one unit vector to another around `pivot`.
+priv fn add_arc(mut out: Path, from: Pt, to: Pt, clockwise: bool, radius: f32, pivot: Pt) {
+    let x = dot(from, to)
+    let y = cross(from, to)
+    if y.abs() <= NEARLY_ZERO && x > 0.0 && (if clockwise { y >= 0.0 } else { y <= 0.0 }) { return }
+    if !clockwise { y = 0.0 - y }
+    let quadrant: u64 = 0
+    if y == 0.0 {
+        quadrant = 2
+    } else if x == 0.0 {
+        quadrant = if y > 0.0 { 1 } else { 3 }
+    } else {
+        if y < 0.0 { quadrant += 2 }
+        if (x < 0.0) != (y < 0.0) { quadrant += 1 }
+    }
+    // Unit arc to the pen's place: turn to `from`, mirror when anticlockwise, then scale and move.
+    let flip: f32 = if clockwise { 1.0 } else { 0.0 - 1.0 }
+    let sx = radius * from.x
+    let kx = radius * ((0.0 - from.y) * flip)
+    let ky = radius * from.y
+    let sy = radius * (from.x * flip)
+    let corners: [Pt; 8] = [
+        Pt { x: 1.0, y: 0.0 }, Pt { x: 1.0, y: 1.0 }, Pt { x: 0.0, y: 1.0 }, Pt { x: 0.0 - 1.0, y: 1.0 },
+        Pt { x: 0.0 - 1.0, y: 0.0 }, Pt { x: 0.0 - 1.0, y: 0.0 - 1.0 }, Pt { x: 0.0, y: 0.0 - 1.0 }, Pt { x: 1.0, y: 0.0 - 1.0 }
+    ]
+    for i in 0..quadrant {
+        let c = turned(corners[i * 2 + 1], sx, kx, ky, sy, pivot)
+        out.conic_to(c, turned(corners[(i * 2 + 2) % 8], sx, kx, ky, sy, pivot), ROOT_HALF)
+    }
+    let last = corners[quadrant * 2]
+    let end = Pt { x, y }
+    let d = dot(last, end)
+    if d < 1.0 {
+        let half = ((1.0 + d) / 2.0).sqrt()
+        let off = with_length(last.plus(end), 1.0 / half) ?? Pt { x: 0.0, y: 0.0 }
+        if (last.x - off.x).abs() > NEARLY_ZERO || (last.y - off.y).abs() > NEARLY_ZERO {
+            out.conic_to(turned(off, sx, kx, ky, sy, pivot), turned(end, sx, kx, ky, sy, pivot), half)
+        }
+    }
+}
+
+@inline
+priv fn turned(p: Pt, sx: f32, kx: f32, ky: f32, sy: f32, pivot: Pt) -> Pt {
+    Pt { x: p.x * sx + p.y * kx + pivot.x, y: p.y * sy + p.x * ky + pivot.y }
+}
+
+/// The outline of a line through these points with butt ends and round joins. Several separate lines may share `out`.
+pub fn stroke(mut out: Path, line: [Pt], width: f32) {
+    if line.len() < 2 { return }
+    let radius = width * 0.5
+    let tiny = NEARLY_ZERO * 0.25
+    let inner = Path.new()
+    let prev = line[0]
+    let first = Pt { x: 0.0, y: 0.0 }
+    let unit = first
+    let segments: u64 = 0
+    for to in line[1..] {
+        if (to.x - prev.x).abs() <= tiny && (to.y - prev.y).abs() <= tiny { continue }
+        let .Some(along) = with_length(to.minus(prev), 1.0) else { continue }
+        let next = Pt { x: along.y, y: 0.0 - along.x }
+        let normal = next.times(radius)
+        if segments == 0 {
+            first = prev.plus(normal)
+            out.move_to(first)
+            inner.move_to(prev.minus(normal))
+        } else {
+            join(mut out, mut inner, unit, prev, next, radius)
+        }
+        out.line_to(to.plus(normal))
+        inner.line_to(to.minus(normal))
+        prev = to
+        unit = next
+        segments += 1
+    }
+    if segments == 0 { return }
+    out.line_to(inner.pts[inner.pts.len() - 1])
+    out.add_reversed(inner)
+    out.line_to(first)
+}
+
+priv fn join(mut outer: Path, mut inner: Path, before: Pt, pivot: Pt, after: Pt, radius: f32) {
+    let d = dot(before, after)
+    if d >= 0.0 && (1.0 - d).abs() <= NEARLY_ZERO { return }
+    if before.x * after.y > before.y * after.x {
+        turn(mut outer, mut inner, before, pivot, after, true, radius)
+    } else {
+        turn(mut inner, mut outer, before.negated(), pivot, after.negated(), false, radius)
+    }
+}
+
+/// `far` goes round the corner; `near` cuts through the pivot.
+priv fn turn(mut far: Path, mut near: Path, before: Pt, pivot: Pt, after: Pt, clockwise: bool, radius: f32) {
+    let arcs = far.verbs.len()
+    add_arc(mut far, before, after, clockwise, radius, pivot)
+    if far.verbs.len() == arcs { return }
+    near.line_to(pivot)
+    near.line_to(pivot.minus(after.times(radius)))
+}
+
+@derive(Copy)
+priv struct Bend {
+    first: Pt
+    first_step: Pt
+    last: Pt
+    step: Pt
+    right: i32  // which way the outline has turned: 1, -1, or 0 before the first turn
+    back: u32
+}
+
+priv fn Bend.step_by(mut b: Bend, v: Pt) -> bool {
+    let c = cross(b.step, v)
+    if c == 0.0 {
+        if dot(b.step, v) >= 0.0 { return true }
+        b.step = v
+        b.back += 1
+        return b.back < 3
+    }
+    let way: i32 = if c > 0.0 { 1 } else { -1 }
+    if b.right != 0 && way != b.right { return false }
+    b.right = way
+    b.step = v
+    true
+}
+
+priv fn Bend.to(mut b: Bend, p: Pt) -> bool {
+    if p == b.last { return true }
+    let v = p.minus(b.last)
+    if b.first == b.last && b.right == 0 && b.step.x == 0.0 && b.step.y == 0.0 {
+        b.step = v
+        b.first_step = v
+    } else if !b.step_by(v) {
+        return false
+    }
+    b.last = p
+    true
+}
+
+priv fn sign(v: f32) -> i32 { if v < 0.0 { 1 } else { 0 } }
+
+/// Skia's test, which decides between its two fillers. They round differently, so its misjudgements count too.
+pub fn Path.convex(p: Path) -> bool {
+    let n = p.pts.len()
+    if n == 0 { return true }
+    if n > 3 {
+        let turns_x: u32 = 0
+        let turns_y: u32 = 0
+        let was_x: i32 = 2
+        let was_y: i32 = 2
+        let from = p.pts[0]
+        for i in 1..=n {
+            let to = p.pts[i % n]
+            let v = to.minus(from)
+            if v.x != 0.0 || v.y != 0.0 {
+                if sign(v.x) != was_x { turns_x += 1 }
+                if sign(v.y) != was_y { turns_y += 1 }
+                if turns_x > 3 || turns_y > 3 { return false }
+                was_x = sign(v.x)
+                was_y = sign(v.y)
+            }
+            from = to
+        }
+    }
+    let zero = Pt { x: 0.0, y: 0.0 }
+    let b = Bend { first: p.pts[0], first_step: zero, last: p.pts[0], step: zero, right: 0, back: 0 }
+    for v in p.verbs[1..] {
+        if v == .Move { return false }
+    }
+    for q in p.pts[1..] {
+        if !b.to(q) { return false }
+    }
+    let first = b.first
+    if !b.to(first) { return false }
+    let step = b.first_step
+    b.step_by(step) && !(b.right == 0 && b.back >= 3)
+}
+
+/// A circle as four quarter arcs, from its right side round through the bottom.
+pub fn circle(mut out: Path, centre: Pt, r: f32) {
+    out.move_to(spoke(1.0, 0.0, centre, r))
+    out.conic_to(spoke(1.0, 1.0, centre, r), spoke(0.0, 1.0, centre, r), ROOT_HALF)
+    out.conic_to(spoke(-1.0, 1.0, centre, r), spoke(-1.0, 0.0, centre, r), ROOT_HALF)
+    out.conic_to(spoke(-1.0, -1.0, centre, r), spoke(0.0, -1.0, centre, r), ROOT_HALF)
+    out.conic_to(spoke(1.0, -1.0, centre, r), spoke(1.0, 0.0, centre, r), ROOT_HALF)
+}
+
+@inline
+priv fn spoke(x: f32, y: f32, centre: Pt, r: f32) -> Pt { Pt { x: x * r + centre.x, y: y * r + centre.y } }
+
+@inline
+pub fn across(a: Pt, b: Pt, y: f32) -> f32 {
+    let dy = b.y - a.y
+    if dy.abs() <= 0.000244140625 { return ((a.x.to_f64() + b.x.to_f64()) * 0.5).to_f32() }
+    let x0 = a.x.to_f64()
+    let x1 = b.x.to_f64()
+    let x = x0 + (y.to_f64() - a.y.to_f64()) * (x1 - x0) / (b.y.to_f64() - a.y.to_f64())
+    std.f64.min(std.f64.max(x, std.f64.min(x0, x1)), std.f64.max(x0, x1)).to_f32()
+}
+
+pub fn down(a: Pt, b: Pt, x: f32) -> f32 {
+    let dx = b.x - a.x
+    let y: f32 = if dx.abs() <= 0.000244140625 {
+        ((a.y.to_f64() + b.y.to_f64()) * 0.5).to_f32()
+    } else {
+        let y0 = a.y.to_f64()
+        (y0 + (x.to_f64() - a.x.to_f64()) * (b.y.to_f64() - y0) / (b.x.to_f64() - a.x.to_f64())).to_f32()
+    }
+    let lo = if a.y < b.y { a.y } else { b.y }
+    let hi = if a.y < b.y { b.y } else { a.y }
+    if y < lo { lo } else if y > hi { hi } else { y }
+}

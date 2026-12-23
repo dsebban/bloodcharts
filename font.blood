@@ -1,0 +1,336 @@
+/// Text the way Chrome draws it: glyphs hinted up and down only, placed at quarter pixels, darkened by Skia's gamma table.
+namespace chart.font
+
+/// The pack isn't one that tools/bake_font.py wrote.
+pub struct BadFont { }
+
+pub const MIN_SIZE: u32 = 8
+pub const MAX_SIZE: u32 = 24
+
+@derive(Copy)
+priv struct Glyph {
+    code: u32
+    advance: u32
+    points: u32
+    ends: u64   // where the contour ends start in the pack
+    contours: u32
+}
+
+/// One weight of one typeface.
+pub struct Font {
+    data: Vec<u8>
+    em: u32
+    ascent: i64
+    descent: i64
+    glyphs: Vec<Glyph>
+    index: Map<u32, u32>
+    kerns: Map<u32, i32>  // first glyph << 16 | second
+    ligatures: Vec<[u32; 4]>
+}
+
+/// Read a pack that tools/bake_font.py wrote.
+pub fn Font.parse(move data: Vec<u8>) -> Font fails { BadFont } {
+    let n = data.len()
+    if n < 22 || data.view_of()[..4] != b"BCF1" { fail BadFont { } }
+    let count = std.bytes.load_u16_le(data, 6).to_u32()
+    let ligatures = std.bytes.load_u16_le(data, 8).to_u64()
+    let kerns = std.bytes.load_u16_le(data, 10).to_u64()
+    if data[20].to_u32() != MIN_SIZE || data[21].to_u32() != MAX_SIZE { fail BadFont { } }
+    let f = Font {
+        em: std.bytes.load_u16_le(data, 4).to_u32()
+        ascent: std.bytes.load_i16_le(data, 12).to_i64(), descent: 0 - std.bytes.load_i16_le(data, 14).to_i64()
+        glyphs: [], index: Map.new(), kerns: Map.new(), ligatures: [], data: []
+    }
+    if f.em == 0 || f.ascent + f.descent <= 0 { fail BadFont { } }
+    let at: u64 = 22
+    let sizes = (MAX_SIZE - MIN_SIZE + 1).to_u64()
+    for i in 0..count {
+        if at + 8 > n { fail BadFont { } }
+        let points = data[at + 6].to_u32()
+        let contours = data[at + 7].to_u32()
+        let g = Glyph {
+            code: std.bytes.load_u32_le(data, at), advance: std.bytes.load_u16_le(data, at + 4).to_u32()
+            points, contours, ends: at + 8
+        }
+        f.index.insert(g.code, i)
+        f.glyphs.push(g)
+        at += 8 + contours.to_u64() + points.to_u64() * 3 + sizes * (2 + points.to_u64() * 2)
+    }
+    if at + ligatures * 8 + kerns * 6 != n { fail BadFont { } }
+    for _ in 0..ligatures {
+        let l: [u32; 4] = [0; 4]
+        for k in 0..4 { l[k] = std.bytes.load_u16_le(data, at + k * 2).to_u32() }
+        f.ligatures.push(l)
+        at += 8
+    }
+    for _ in 0..kerns {
+        let pair = std.bytes.load_u16_le(data, at).to_u32() << 16 | std.bytes.load_u16_le(data, at + 2).to_u32()
+        f.kerns.insert(pair, std.bytes.load_i16_le(data, at + 4).to_i32())
+        at += 6
+    }
+    f.data = data
+    f
+}
+
+/// A glyph and how far right of the text's start it goes, in font units.
+@derive(Copy)
+priv struct Placed {
+    glyph: u32
+    x: i64
+}
+
+/// Glyphs the pack lacks leave an empty box's worth of space, the width of a zero.
+priv fn Font.shape(f: Font, text: str, mut out: Vec<Placed>) -> i64 {
+    out.clear()
+    let missing = f.index.get_cloned('0') ?? 0
+    for c in text.chars() { out.push(Placed { glyph: f.index.get_cloned(c) ?? missing, x: 0 }) }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < out.len() {
+        let g = out[i].glyph
+        let used: u64 = 1
+        for l in f.ligatures {
+            if l[0] != g || i + 1 >= out.len() || l[1] != out[i + 1].glyph { continue }
+            if l[2] == 0xffff {
+                g = l[3]
+                used = 2
+                break
+            }
+            if i + 2 < out.len() && l[2] == out[i + 2].glyph {
+                g = l[3]
+                used = 3
+                break
+            }
+        }
+        out[n] = Placed { glyph: g, x: 0 }
+        n += 1
+        i += used
+    }
+    out.truncate(n)
+    let x: i64 = 0
+    for k in 0..n {
+        let g = out[k].glyph
+        out[k].x = x
+        x += f.glyphs[g.to_u64()].advance.to_i64()
+        if k + 1 < n { x += (f.kerns.get_cloned(g << 16 | out[k + 1].glyph) ?? 0).to_i64() }
+    }
+    x
+}
+
+/// How far below the middle of the text its baseline sits.
+pub fn Font.drop(f: Font, size: u32) -> f64 {
+    let up = (size.to_f64() * 64.0 * f.ascent.to_f64() / (f.ascent + f.descent).to_f64() + 0.5).floor()
+    (up - size.to_f64() * 32.0) / 64.0
+}
+
+/// A shape of coverage, and where its corner goes from the pen's place on the baseline.
+priv struct Stamp {
+    left: i32
+    top: i32
+    w: i32
+    h: i32
+    cover: Vec<u8>
+}
+
+/// Draws and measures text in one font. It keeps every glyph it has filled, so a label costs only the copying.
+pub struct Writer {
+    font: Font
+    pen: chart.fill.Pen
+    path: chart.path.Path
+    stamps: Vec<Stamp>
+    known: Map<u64, u64>
+    gammas: Map<u32, [u8; 256]>
+    placed: Vec<Placed>
+}
+
+pub fn Writer.new(move font: Font) -> Writer {
+    Writer { font, pen: chart.fill.Pen.new(), path: chart.path.Path.new(), stamps: [], known: Map.new(), gammas: Map.new(), placed: [] }
+}
+
+/// How wide the text is, in pixels.
+pub fn Writer.width(mut w: Writer, text: str, size: u32) -> f64 {
+    (w.font.shape(text, mut w.placed) * size.to_i64()).to_f64() / w.font.em.to_f64()
+}
+
+/// Half of how much further the text's box reaches above its middle than below. It depends on which letters it has.
+pub fn Writer.lean(mut w: Writer, text: str, size: u32) -> f64 {
+    w.font.shape(text, mut w.placed)
+    let up: i64 = MIN_Y
+    let down: i64 = 0 - MIN_Y
+    for p in w.placed {
+        let (lo, hi) = w.font.reach(p.glyph, size)
+        if lo > hi { continue }
+        up = std.num.max(up, hi)
+        down = std.num.min(down, lo)
+    }
+    if up < down { return 0.0 }
+    let drop = w.font.drop(size)
+    ((up.to_f64() - drop) - (drop - down.to_f64())) / 2.0
+}
+
+const MIN_Y: i64 = -100000
+
+/// The whole pixels a glyph reaches down and up to. The first is greater when it has no ink.
+priv fn Font.reach(f: Font, glyph: u32, size: u32) -> (i64, i64) {
+    let g = f.glyphs[glyph.to_u64()]
+    if g.points == 0 { return (1, 0) }
+    let at = f.heights(g, size)
+    let lo: i64 = 0 - MIN_Y
+    let hi: i64 = MIN_Y
+    for i in 0..g.points.to_u64() {
+        let y = std.bytes.load_i16_le(f.data, at + 2 + i * 2).to_i64()
+        lo = std.num.min(lo, y)
+        hi = std.num.max(hi, y)
+    }
+    (lo >> 6, hi + 63 >> 6)
+}
+
+@inline
+priv fn Font.heights(f: Font, g: Glyph, size: u32) -> u64 {
+    let points = g.points.to_u64()
+    g.ends + g.contours.to_u64() + points * 3 + (size - MIN_SIZE).to_u64() * (2 + points * 2)
+}
+
+/// The glyph's outline with the pen `quarter` quarters of a pixel into its first pixel.
+priv fn Font.outline(f: Font, g: Glyph, size: u32, quarter: u32, mut out: chart.path.Path) {
+    out.clear()
+    let points = g.points.to_u64()
+    let flags = g.ends + g.contours.to_u64()
+    let across = flags + points
+    let up = f.heights(g, size)
+    let shift = std.bytes.load_i16_le(f.data, up).to_i64()
+    let em = f.em.to_i64()
+    let scale = ((size.to_i64() * 64 << 16) + em / 2) / em
+    let step = quarter.to_f32() * 0.25
+    let first: u64 = 0
+    for c in 0..g.contours.to_u64() {
+        let end = f.data[g.ends + c].to_u64()
+        let n = end + 1 - first
+        let point = first
+        if n < 2 {
+            first = end + 1
+            continue
+        }
+        // Start on the outline, halfway to the last point when neither end is on it.
+        let last_on = f.data[flags + end] == 1
+        let start = f.spot(across, up, scale, shift, first)
+        let begin: u64 = 1
+        if f.data[flags + first] == 0 {
+            let last = f.spot(across, up, scale, shift, end)
+            if last_on {
+                start = last
+                n -= 1
+            } else {
+                start = middle(start, last)
+            }
+            begin = 0
+        }
+        out.move_to(start.at(step))
+        let held = start
+        let holding = false
+        for k in begin..n {
+            let p = f.spot(across, up, scale, shift, point + k)
+            if f.data[flags + point + k] == 1 {
+                if holding { out.quad_to(held.at(step), p.at(step)) } else { out.line_to(p.at(step)) }
+                holding = false
+            } else {
+                if holding { out.quad_to(held.at(step), middle(held, p).at(step)) }
+                held = p
+                holding = true
+            }
+        }
+        if holding { out.quad_to(held.at(step), start.at(step)) }
+        first = end + 1
+    }
+}
+
+/// A point of a glyph in 64ths of a pixel, y up.
+@derive(Copy)
+priv struct Dot {
+    x: i64
+    y: i64
+}
+
+@inline
+priv fn Dot.at(d: Dot, step: f32) -> chart.path.Pt { chart.path.Pt { x: d.x.to_f32() / 64.0 + step, y: 0.0 - d.y.to_f32() / 64.0 } }
+
+/// Chrome's font code keeps to whole 64ths here, cutting towards zero.
+@inline
+priv fn middle(a: Dot, b: Dot) -> Dot { Dot { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }
+
+@inline
+priv fn Font.spot(f: Font, across: u64, up: u64, scale: i64, shift: i64, i: u64) -> Dot {
+    let x = std.bytes.load_i16_le(f.data, across + i * 2).to_i64()
+    let wide = if x < 0 { 0 - ((0 - x) * scale + 0x8000 >> 16) } else { x * scale + 0x8000 >> 16 }
+    Dot { x: wide + shift, y: std.bytes.load_i16_le(f.data, up + 2 + i * 2).to_i64() }
+}
+
+priv const CONTRAST: f64 = 0.2
+priv const GAMMA: f64 = 1.1875  // Chrome asks for 1.2; Skia keeps 64ths, rounded down
+
+/// The brightness Skia darkens text for, one of eight. Each channel is cut to three bits first.
+priv fn shade(c: chart.canvas.Color) -> u32 { (eighth(c.r) * 54 + eighth(c.g) * 183 + eighth(c.b) * 19 >> 8) >> 5 }
+
+priv fn eighth(v: u8) -> u32 {
+    let base = v.to_u32() >> 5 << 5
+    base | base >> 3 | base >> 6
+}
+
+priv fn gamma_table(tone: u32) -> [u8; 256] {
+    let src = eighth((tone << 5).to_u8()).to_f32() / 255.0
+    let dst: f32 = 1.0 - src
+    let line_src = power(src, GAMMA)
+    let line_dst = power(dst, GAMMA)
+    let contrast = CONTRAST.to_f32() * line_dst
+    let out: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let raw = i.to_f32() / 255.0
+        let a = raw + (1.0 - raw) * contrast * raw
+        let got = if (src - dst).abs() < 1.0 / 256.0 {
+            a
+        } else {
+            (power(line_src * a + (1.0 - a) * line_dst, 1.0 / GAMMA) - dst) / (src - dst)
+        }
+        out[i] = (255.0 * got + 0.5).floor().to_u8()
+    }
+    out
+}
+
+@inline
+priv fn power(x: f32, y: f64) -> f32 { std.f64.pow(x.to_f64(), y).to_f32() }
+
+priv fn Writer.stamp(mut w: Writer, mut c: chart.canvas.Canvas, glyph: u32, size: u32, quarter: u32, tone: u32) -> u64 {
+    let key = glyph.to_u64() << 32 | size.to_u64() << 16 | tone.to_u64() << 8 | quarter.to_u64()
+    if w.known.get_cloned(key) is .Some(i) { return i }
+    let g = w.font.glyphs[glyph.to_u64()]
+    w.font.outline(g, size, quarter, mut w.path)
+    let f = chart.fill.Frame.of(w.path)
+    if !w.gammas.contains(tone) { w.gammas.insert(tone, gamma_table(tone)) }
+    let table = w.gammas.get_cloned(tone) ?? gamma_table(tone)
+    let cover = w.pen.shape(mut c, w.path, f)
+    for a in mut cover { a = table[a.to_u64()] }
+    let i = w.stamps.len()
+    w.stamps.push(Stamp { left: f.left.to_i32(), top: f.top.to_i32(), w: (f.right - f.left).to_i32(), h: (f.bottom - f.top).to_i32(), cover })
+    w.known.insert(key, i)
+    i
+}
+
+/// Write text whose left end is at `x` and whose middle is at `y`, from the corner of the canvas's current area.
+pub fn Writer.write(mut w: Writer, mut c: chart.canvas.Canvas, text: str, x: f64, y: f64, size: u32, color: chart.canvas.Color)
+    requires size >= MIN_SIZE && size <= MAX_SIZE {
+    w.font.shape(text, mut w.placed)
+    let over = color.premultiplied()
+    let tone = shade(color)
+    let base = ((y + w.font.drop(size)).to_f32().to_f64() + 0.5).floor().to_i32()
+    let em = w.font.em.to_f64()
+    let left = x.to_f32()
+    for i in 0..w.placed.len() {
+        let p = w.placed[i]
+        if w.font.glyphs[p.glyph.to_u64()].points == 0 { continue }
+        let at = left + ((p.x * size.to_i64()).to_f64() / em).to_f32()
+        let quarters = ((at + 0.125).to_f64() * 4.0).floor().to_i64()
+        let s = w.stamp(mut c, p.glyph, size, (quarters & 3).to_u32(), tone)
+        let t = w.stamps[s]
+        c.mask((quarters >> 2).to_i32() + t.left, base + t.top, t.w, t.h, t.cover, over)
+    }
+}

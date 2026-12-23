@@ -1,0 +1,298 @@
+/// Reads a chart from JSON written with Lightweight Charts' own option names, the format cases/README.md describes.
+namespace chart.read
+
+/// Where the JSON isn't a chart, and why.
+pub struct Wrong {
+    pub at: str
+    pub why: str
+}
+
+priv fn wrong(at: str, why: str) -> Wrong { Wrong { at: at.clone(), why: why.clone() } }
+
+/// A setting nobody reads would change the oracle's picture and not ours, so unknown names are refused.
+priv fn only(v: std.json.Value, at: str, known: [str]) fails { Wrong } {
+    match v {
+        .Object { keys, .. } => for i in 0..keys.len() {
+            let found = false
+            for k in known { found = found || k == keys[i] }
+            if !found { fail wrong("$at.${keys[i]}", "is not supported") }
+        }
+        _ => fail wrong(at, "must be an object")
+    }
+}
+
+priv fn number(v: std.json.Value, key: str, usual: f64) -> f64 fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { return usual }
+    x.as_f64() ?? fail wrong(key, "must be a number")
+}
+
+priv fn whole(v: std.json.Value, key: str, usual: u32) -> u32 fails { Wrong } {
+    let n = number(v, key, usual.to_f64())?
+    if n < 0.0 || n > 1e6 || n.floor() != n { fail wrong(key, "must be a whole number") }
+    n.to_u32()
+}
+
+priv fn yes(v: std.json.Value, key: str, usual: bool) -> bool fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { return usual }
+    x.as_bool() ?? fail wrong(key, "must be true or false")
+}
+
+priv fn text(v: std.json.Value, key: str) -> Option<str> fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    .Some(x.as_str() ?? fail wrong(key, "must be text"))
+}
+
+priv fn color(v: std.json.Value, key: str, usual: chart.canvas.Color) -> chart.canvas.Color fails { Wrong } {
+    let .Some(s) = text(v, key)? else { return usual }
+    chart.canvas.Color.parse(s) ?? fail wrong(key, "is not a colour")
+}
+
+/// A choice Lightweight Charts numbers from 0.
+priv fn choice<T: std.Copy>(v: std.json.Value, key: str, from: [T]) -> Option<T> fails { Wrong } {
+    if v.get_view(key).is_none() { return .None }
+    let i = whole(v, key, 0)?.to_u64()
+    if i >= from.len() { fail wrong(key, "is not one of the choices") }
+    .Some(from[i])
+}
+
+const DASHES: [chart.LineStyle; 5] = [.Solid, .Dotted, .Dashed, .LargeDashed, .SparseDotted]
+const MODES: [chart.ScaleMode; 4] = [.Normal, .Logarithmic, .Percentage, .IndexedTo100]
+const SHAPES: [chart.LineType; 2] = [.Simple, .WithSteps]
+
+/// Seconds since 1970, from a number of them or a date like 2024-01-31.
+priv fn time(v: std.json.Value) -> i64 fails { Wrong } {
+    let .Some(x) = v.get_view("time") else { fail wrong("time", "is missing") }
+    if x.as_i64() is .Some(n) { return n }
+    let s = x.as_str() ?? ""
+    let b = std.bytes.of_str(s)
+    if b.len() != 10 || b[4] != '-' || b[7] != '-' { fail wrong(s, "is not a date like 2024-01-31") }
+    let n: [i64; 3] = [0; 3]
+    let k: u64 = 0
+    for c in b {
+        if c == '-' {
+            k += 1
+        } else {
+            if c < '0' || c > '9' || k > 2 { fail wrong(s, "is not a date like 2024-01-31") }
+            n[k] = n[k] * 10 + (c - '0').to_i64()
+        }
+    }
+    let t = chart.scale.midnight(n[0], n[1], n[2])
+    if chart.scale.civil(t) != (n[0], n[1], n[2]) { fail wrong(s, "is not a day") }
+    t
+}
+
+priv fn grid(v: std.json.Value, key: str) -> chart.GridLines fails { Wrong } {
+    let o = chart.GridLines { }
+    let .Some(g) = v.get_view(key) else { return o }
+    only(g, key, ["color", "style", "visible"])?
+    chart.GridLines {
+        color: color(g, "color", o.color)?, style: choice(g, "style", DASHES)? ?? o.style, visible: yes(g, "visible", true)?
+    }
+}
+
+priv fn options(v: std.json.Value) -> chart.Options fails { Wrong } {
+    let o = chart.Options { }
+    only(v, "options", ["layout", "grid", "rightPriceScale", "timeScale", "crosshair"])?
+    if v.get_view("layout") is .Some(l) {
+        only(l, "layout", ["background", "textColor", "fontSize"])?
+        o.text_color = color(l, "textColor", o.text_color)?
+        o.font_size = whole(l, "fontSize", o.font_size)?
+        if l.get_view("background") is .Some(b) {
+            only(b, "background", ["type", "color"])?
+            o.background = color(b, "color", o.background)?
+        }
+    }
+    if v.get_view("grid") is .Some(g) {
+        only(g, "grid", ["vertLines", "horzLines"])?
+        o.vert_lines = grid(g, "vertLines")?
+        o.horz_lines = grid(g, "horzLines")?
+    }
+    if v.get_view("rightPriceScale") is .Some(p) {
+        only(p, "rightPriceScale", ["visible", "mode", "invertScale", "borderVisible", "borderColor", "entireTextOnly", "ticksVisible",
+            "scaleMargins", "minimumWidth"])?
+        let s = o.price_scale
+        s.visible = yes(p, "visible", s.visible)?
+        s.mode = choice(p, "mode", MODES)? ?? s.mode
+        s.inverted = yes(p, "invertScale", s.inverted)?
+        s.border_visible = yes(p, "borderVisible", s.border_visible)?
+        s.border_color = color(p, "borderColor", s.border_color)?
+        s.entire_text_only = yes(p, "entireTextOnly", s.entire_text_only)?
+        s.ticks_visible = yes(p, "ticksVisible", s.ticks_visible)?
+        s.minimum_width = number(p, "minimumWidth", s.minimum_width)?
+        if p.get_view("scaleMargins") is .Some(m) {
+            only(m, "scaleMargins", ["top", "bottom"])?
+            s.margin_top = number(m, "top", s.margin_top)?
+            s.margin_bottom = number(m, "bottom", s.margin_bottom)?
+        }
+        o.price_scale = s
+    }
+    if v.get_view("timeScale") is .Some(t) {
+        only(t, "timeScale", ["visible", "rightOffset", "barSpacing", "minBarSpacing", "maxBarSpacing", "borderVisible", "borderColor",
+            "timeVisible", "secondsVisible", "ticksVisible", "minimumHeight", "allowBoldLabels"])?
+        let s = o.time_scale
+        s.visible = yes(t, "visible", s.visible)?
+        s.right_offset = number(t, "rightOffset", s.right_offset)?
+        s.bar_spacing = number(t, "barSpacing", s.bar_spacing)?
+        s.min_bar_spacing = number(t, "minBarSpacing", s.min_bar_spacing)?
+        s.max_bar_spacing = number(t, "maxBarSpacing", s.max_bar_spacing)?
+        s.border_visible = yes(t, "borderVisible", s.border_visible)?
+        s.border_color = color(t, "borderColor", s.border_color)?
+        s.time_visible = yes(t, "timeVisible", s.time_visible)?
+        s.seconds_visible = yes(t, "secondsVisible", s.seconds_visible)?
+        s.ticks_visible = yes(t, "ticksVisible", s.ticks_visible)?
+        s.minimum_height = number(t, "minimumHeight", s.minimum_height)?
+        s.bold_labels = yes(t, "allowBoldLabels", s.bold_labels)?
+        o.time_scale = s
+    }
+    if v.get_view("crosshair") is .Some(c) {
+        only(c, "crosshair", ["mode"])?
+        o.crosshair_labels = whole(c, "mode", 1)? != 2
+    }
+    o
+}
+
+const UP: chart.canvas.Color = chart.canvas.Color { r: 0x26, g: 0xa6, b: 0x9a }
+const DOWN: chart.canvas.Color = chart.canvas.Color { r: 0xef, g: 0x53, b: 0x50 }
+
+priv fn pair(v: std.json.Value, up: str, down: str) -> chart.Colors fails { Wrong } {
+    chart.Colors { up: color(v, up, UP)?, down: color(v, down, DOWN)? }
+}
+
+const COMMON: [str; 3] = ["priceLineVisible", "lastValueVisible", "priceFormat"]
+
+priv fn style(v: std.json.Value, kind: str) -> chart.Style fails { Wrong } {
+    let known: Vec<str> = [c.clone() for c in COMMON]
+    if yes(v, "priceLineVisible", true)? { fail wrong("priceLineVisible", "must be false; the last-price line isn't supported") }
+    if yes(v, "lastValueVisible", true)? { fail wrong("lastValueVisible", "must be false; the last-price label isn't supported") }
+    let own: Vec<str> = if kind == "bar" {
+        ["upColor", "downColor", "openVisible", "thinBars"]
+    } else if kind == "candlestick" {
+        ["upColor", "downColor", "borderUpColor", "borderDownColor", "wickUpColor", "wickDownColor", "borderVisible", "wickVisible"]
+    } else if kind == "line" {
+        ["color", "lineWidth", "lineStyle", "lineType", "crosshairMarkerVisible", "pointMarkersVisible"]
+    } else if kind == "histogram" {
+        ["color", "base"]
+    } else {
+        fail wrong(kind, "is not a series type this library draws")
+    }
+    for k in own { known.push(k.clone()) }
+    only(v, "options", known)?
+    if kind == "bar" {
+        .Bars { colors: pair(v, "upColor", "downColor")?, open_visible: yes(v, "openVisible", true)?, thin: yes(v, "thinBars", true)? }
+    } else if kind == "candlestick" {
+        .Candles {
+            body: pair(v, "upColor", "downColor")?, border: pair(v, "borderUpColor", "borderDownColor")?
+            wick: pair(v, "wickUpColor", "wickDownColor")?
+            border_visible: yes(v, "borderVisible", true)?, wick_visible: yes(v, "wickVisible", true)?
+        }
+    } else if kind == "line" {
+        if yes(v, "pointMarkersVisible", false)? { fail wrong("pointMarkersVisible", "not supported") }
+        let width = whole(v, "lineWidth", 3)?
+        if width < 1 || width > 4 { fail wrong("lineWidth", "must be 1 to 4") }
+        .Line {
+            color: color(v, "color", chart.canvas.Color { r: 0x21, g: 0x96, b: 0xf3 })?, width
+            dash: choice(v, "lineStyle", DASHES)? ?? .Solid, shape: choice(v, "lineType", SHAPES)? ?? .Simple
+        }
+    } else {
+        .Histogram { color: color(v, "color", UP)?, base: number(v, "base", 0.0)? }
+    }
+}
+
+priv fn bar(v: std.json.Value) -> chart.Bar fails { Wrong } {
+    let t = time(v)?
+    let own: Option<chart.canvas.Color> = if v.get_view("color").is_some() { .Some(color(v, "color", UP)?) } else { .None }
+    let b = if v.get_view("value").is_some() {
+        only(v, "data", ["time", "value", "color"])?
+        chart.point(t, number(v, "value", 0.0)?)
+    } else {
+        only(v, "data", ["time", "open", "high", "low", "close", "color"])?
+        let price: [f64; 4] = [0.0; 4]
+        let names = ["open", "high", "low", "close"]
+        for i in 0..4 {
+            if v.get_view(names[i]).is_none() { fail wrong(names[i], "is missing") }
+            price[i] = number(v, names[i], 0.0)?
+        }
+        chart.Bar { time: t, open: price[0], high: price[1], low: price[2], close: price[3] }
+    }
+    b.color = own
+    b
+}
+
+const POSITIONS: [(str, chart.Position); 6] = [
+    ("aboveBar", .AboveBar), ("belowBar", .BelowBar), ("inBar", .InBar), ("atPriceTop", .AtPriceTop),
+    ("atPriceBottom", .AtPriceBottom), ("atPriceMiddle", .AtPriceMiddle)
+]
+const MARKS: [(str, chart.Shape); 4] = [("circle", .Circle), ("square", .Square), ("arrowUp", .ArrowUp), ("arrowDown", .ArrowDown)]
+
+priv fn named<T: std.Copy>(v: std.json.Value, key: str, from: [(str, T)]) -> T fails { Wrong } {
+    let name = text(v, key)? ?? fail wrong(key, "is missing")
+    for p in from {
+        if p.0 == name { return p.1 }
+    }
+    fail wrong(name, "is not a $key")
+}
+
+priv fn marker(v: std.json.Value) -> chart.Marker fails { Wrong } {
+    only(v, "markers", ["time", "position", "shape", "color", "text", "size", "price"])?
+    let position = named(v, "position", POSITIONS)?
+    if (position is .AtPriceTop | .AtPriceBottom | .AtPriceMiddle) && v.get_view("price").is_none() { fail wrong("price", "is missing") }
+    chart.Marker {
+        time: time(v)?, position, shape: named(v, "shape", MARKS)?, color: color(v, "color", chart.canvas.Color { r: 0, g: 0, b: 0 })?
+        text: text(v, "text")? ?? "", size: number(v, "size", 1.0)?, price: number(v, "price", 0.0)?
+    }
+}
+
+/// How many things are in a list that may be left out.
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    let .Some(list) = v.get_view(key) else { return 0 }
+    if list.is_array() { list.len() } else { 0 }
+}
+
+priv fn item(v: std.json.Value, key: str, i: u64) -> view std.json.Value from { v } fails { Wrong } {
+    let .Some(list) = v.get_view(key) else { fail wrong(key, "is missing") }
+    list.at_view(i) ?? fail wrong(key, "is missing")
+}
+
+priv fn series(v: std.json.Value) -> chart.Series fails { Wrong } {
+    only(v, "series", ["type", "options", "data", "markers", "markersOptions", "priceLines", "autoscale"])?
+    let kind = text(v, "type")? ?? fail wrong("type", "is missing")
+    let .Some(o) = v.get_view("options") else { fail wrong("options", "is missing") }
+    let s = chart.Series { style: style(o, kind)?, bars: [], autoscale: yes(v, "autoscale", true)? }
+    if o.get_view("priceFormat") is .Some(f) {
+        only(f, "priceFormat", ["type", "precision", "minMove"])?
+        s.precision = whole(f, "precision", 2)?
+        s.min_move = number(f, "minMove", 0.01)?
+        if s.precision > 15 || !(s.min_move > 0.0) { fail wrong("priceFormat", "has an impossible precision or step") }
+    }
+    for i in 0..count(v, "data") { s.bars.push(bar(item(v, "data", i)?)?) }
+    for i in 0..count(v, "markers") { s.markers.push(marker(item(v, "markers", i)?)?) }
+    if v.get_view("markersOptions") is .Some(m) {
+        only(m, "markersOptions", ["autoScale"])?
+        s.markers_autoscale = yes(m, "autoScale", true)?
+    }
+    for i in 0..count(v, "priceLines") {
+        let p = item(v, "priceLines", i)?
+        only(p, "priceLines", ["price", "color", "lineWidth", "lineStyle", "axisLabelVisible", "title"])?
+        if yes(p, "axisLabelVisible", true)? { fail wrong("axisLabelVisible", "must be false; labels of level lines aren't supported") }
+        s.price_lines.push(chart.PriceLine {
+            price: number(p, "price", 0.0)?, color: color(p, "color", chart.canvas.Color { r: 0xff, g: 0, b: 0 })?
+            width: whole(p, "lineWidth", 1)?, dash: choice(p, "lineStyle", DASHES)? ?? .Dashed
+        })
+    }
+    s
+}
+
+pub fn chart_of(json: [u8]) -> chart.Chart fails { Wrong } {
+    let v = try { std.json.Value.parse_bytes(json)? } catch { _ => fail wrong("the file", "is not JSON") }
+    only(v, "chart", ["width", "height", "options", "series", "visible", "fit", "font"])?
+    let c = chart.Chart { width: whole(v, "width", 0)?, height: whole(v, "height", 0)? }
+    if v.get_view("options") is .Some(o) { c.options = options(o)? }
+    for i in 0..count(v, "series") { c.series.push(series(item(v, "series", i)?)?) }
+    if v.get_view("visible") is .Some(r) {
+        only(r, "visible", ["from", "to"])?
+        c.view = .Bars(chart.Range { from: number(r, "from", 0.0)?, to: number(r, "to", 0.0)? })
+    } else if yes(v, "fit", false)? {
+        c.view = .Fit
+    }
+    c
+}

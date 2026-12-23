@@ -1,0 +1,1141 @@
+/// Fills outlines the way Skia's analytic scan converter does, coverage for coverage.
+namespace chart.fill
+
+/// Where coverage goes. Shapes at most 32 pixels wide and 1,024 bytes big gather in a mask of their own first. Wider ones
+/// gather a row at a time, and rows fully inside the outline skip even that and go straight to the picture.
+pub struct Pen {
+    masked: bool = false
+    cut: bool = false  // the picture ends before the shape does, on the left or right
+    sum: bool = false  // overlapping parts may add up past 255
+    left: i64 = 0
+    top: i64 = 0
+    w: i64 = 0
+    h: i64 = 0
+    y: i64 = 0
+    from: i64 = 0  // the part of the row that has coverage
+    to: i64 = 0
+    over: u32 = 0
+    pub cover: Vec<u8> = []
+    pool: Vec<chart.edge.Edge> = []
+    order: Vec<u64> = []
+}
+
+pub fn Pen.new() -> Pen { Pen { } }
+
+/// A box in whole pixels: left, top, right and bottom.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+pub fn Frame.of(p: chart.path.Path) -> Frame {
+    let (left, top, right, bottom) = p.bounds()
+    Frame {
+        left: left.to_f64().floor().to_i64(), top: top.to_f64().floor().to_i64()
+        right: right.to_f64().ceil().to_i64(), bottom: bottom.to_f64().ceil().to_i64()
+    }
+}
+
+/// A pixel's parts add up to at most 256, which stands for 255.
+@inline
+priv fn whole(a: u32) -> u8 { (a - (a >> 8)).to_u8() }
+
+@inline
+priv fn capped(a: u32) -> u8 { std.num.min(a, 255).to_u8() }
+
+@inline
+priv fn Pen.cell(p: Pen, x: i64, y: i64) -> u64 { ((y - p.top) * p.w + x - p.left).to_u64() }
+
+priv fn Pen.flush(mut p: Pen, mut c: chart.canvas.Canvas) {
+    if p.from < p.to {
+        let y = p.y.to_i32()
+        let x = p.from
+        while x < p.to {
+            let a = p.cover[x.to_u64()]
+            let end = x + 1
+            while end < p.to && p.cover[end.to_u64()] == a { end += 1 }
+            let shown: u8 = if a > 247 { 255 } else if a < 8 { 0 } else { a }
+            if shown != 0 { c.cover_run((p.left + x).to_i32(), y, (end - x).to_i32(), p.over, shown) }
+            x = end
+        }
+        for i in p.from.to_u64()..p.to.to_u64() { p.cover[i] = 0 }
+    }
+    p.from = MAX_X
+    p.to = 0
+}
+
+const MAX_X: i64 = 1 << 40
+
+@inline
+priv fn Pen.leave(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, next: i64) {
+    if !p.masked && y >> 16 != next >> 16 { p.flush(mut c) }
+}
+
+/// Add coverage to some pixels of a row.
+priv fn Pen.add(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, n: i64, a: u32) {
+    let from = std.num.max(x - p.left, 0)
+    let to = std.num.min(x - p.left + n, p.w)
+    if from >= to { return }
+    let row: i64 = if p.masked { (y - p.top) * p.w } else { 0 }
+    if !p.masked {
+        if y != p.y {
+            p.flush(mut c)
+            p.y = y
+        }
+        p.from = std.num.min(p.from, from)
+        p.to = std.num.max(p.to, to)
+    }
+    for i in (row + from).to_u64()..(row + to).to_u64() {
+        let was = p.cover[i].to_u32()
+        p.cover[i] = if p.sum { capped(was + a) } else { whole(was + a) }
+    }
+}
+
+/// Coverage that is already the pixel's whole share. It replaces what a mask holds, and blends at once otherwise.
+priv fn Pen.column(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, h: i64, a: u32) {
+    if a == 0 { return }
+    if p.masked {
+        for row in y..y + h {
+            p.cover[p.cell(x, row)] = a.to_u8()
+        }
+    } else if x >= p.left && x < p.left + p.w {
+        for row in y..y + h {
+            c.cover_run(x.to_i32(), row.to_i32(), 1, p.over, a.to_u8())
+        }
+    }
+}
+
+priv fn Pen.solid(mut p: Pen, mut c: chart.canvas.Canvas, x: i64, y: i64, w: i64, h: i64) {
+    if w <= 0 { return }
+    if p.masked {
+        for row in y..y + h {
+            let at = p.cell(x, row)
+            for i in at..at + w.to_u64() { p.cover[i] = 255 }
+        }
+    } else {
+        c.rect(std.num.max(x, p.left), y, std.num.min(x + w, p.left + p.w) - std.num.max(x, p.left), h, p.over)
+    }
+}
+
+/// How one row takes its coverage.
+@derive(Copy)
+priv struct Row {
+    y: i64
+    full: u32     // the coverage of a pixel wholly inside, less than 255 when the row is cut
+    direct: bool  // nothing else can touch these pixels, so they need no gathering
+}
+
+priv fn Pen.one(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32) {
+    if r.direct {
+        if p.masked {
+            p.cover[p.cell(x, r.y)] = a.to_u8()
+        } else {
+            p.column(mut c, x, r.y, 1, a)
+        }
+    } else {
+        p.share(mut c, r.y, x, a * r.full >> 8)
+    }
+}
+
+/// Add to one pixel. A mask caps every sum at 255.
+@inline
+priv fn Pen.share(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, x: i64, a: u32) {
+    if p.masked {
+        let i = p.cell(x, y)
+        p.cover[i] = capped(p.cover[i].to_u32() + a)
+    } else {
+        p.add(mut c, x, y, 1, a)
+    }
+}
+
+priv fn Pen.two(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, a: u32, b: u32) {
+    if r.direct && !p.masked {
+        if p.cut {
+            p.column(mut c, x, r.y, 1, a)
+            p.column(mut c, x + 1, r.y, 1, b)
+        } else {
+            c.cover_pair(x.to_i32(), r.y.to_i32(), false, p.over, a.to_u8(), b.to_u8())
+        }
+    } else {
+        p.share(mut c, r.y, x, a)
+        p.share(mut c, r.y, x + 1, b)
+    }
+}
+
+priv fn Pen.inside(mut p: Pen, mut c: chart.canvas.Canvas, r: Row, x: i64, n: i64) {
+    if p.masked {
+        for i in x..x + n {
+            p.share(mut c, r.y, i, r.full)
+        }
+    } else if r.direct {
+        p.solid(mut c, x, r.y, n, 1)
+    } else {
+        p.add(mut c, x, r.y, n, r.full)
+    }
+}
+
+@inline
+priv fn fixed_alpha(v: i64) -> u32 { (255 * v + 32768 >> 16).to_u32() & 255 }
+
+@inline
+priv fn trapezoid(a: i64, b: i64) -> u32 { ((a + b) / 2 >> 8).to_u32() & 255 }
+
+@inline
+priv fn corner(a: i64, b: i64) -> u32 { ((a >> 11) * (a >> 11) * (b >> 11) >> 8).to_u32() & 255 }
+
+/// What lies above a line that runs right and down across `n` pixels, from l to r.
+priv fn above(mut out: [u8], l: i64, r: i64, dy: i64, full: u32) {
+    let n = chart.edge.ceil(r)
+    if n == 0 { return }
+    if n == 1 {
+        out[0] = ((((n << 17) - l - r >> 9).to_u32() & 255) * full >> 8).to_u8()
+        return
+    }
+    let first = chart.edge.ONE - l
+    let last = r - (n - 1 << 16)
+    let h = chart.edge.mul(first, dy)
+    out[0] = (chart.edge.mul(first, h) >> 9).to_u8()
+    let a = chart.edge.clip32(h + (dy >> 1))
+    for i in 1..n - 1 {
+        out[i.to_u64()] = (a >> 8).to_u8()
+        a = chart.edge.clip32(a + dy)
+    }
+    out[(n - 1).to_u64()] = (full.to_i64() - corner(last, dy).to_i64()).to_u8()
+}
+
+priv fn below(mut out: [u8], l: i64, r: i64, dy: i64, full: u32) {
+    let n = chart.edge.ceil(r)
+    if n == 0 { return }
+    if n == 1 {
+        out[0] = (trapezoid(l, r) * full >> 8).to_u8()
+        return
+    }
+    let first = chart.edge.ONE - l
+    let last = r - (n - 1 << 16)
+    let h = chart.edge.mul(last, dy)
+    out[(n - 1).to_u64()] = (chart.edge.mul(last, h) >> 9).to_u8()
+    let a = chart.edge.clip32(h + (dy >> 1))
+    let i = n - 2
+    while i > 0 {
+        out[i.to_u64()] = (a >> 8).to_u8()
+        a = chart.edge.clip32(a + dy)
+        i -= 1
+    }
+    out[0] = (full.to_i64() - corner(first, dy).to_i64()).to_u8()
+}
+
+@inline
+priv fn less(a: u8, b: u32) -> u8 { if a.to_u32() > b { (a.to_u32() - b).to_u8() } else { 0 } }
+
+/// A row whose two edges share pixels, or whose one edge crosses three or more.
+priv fn Pen.slab(
+    mut p: Pen, mut c: chart.canvas.Canvas, r: Row, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64
+) {
+    let x = ul >> 16
+    let n = chart.edge.ceil(lr) - x
+    if n <= 0 { return }
+    if n == 1 {
+        p.one(mut c, r, x, trapezoid(ur - ul, lr - ll))
+        return
+    }
+    if n > WIDE {
+        p.wide(mut c, r, ul, ur, ll, lr, ldy, rdy)
+    } else {
+        let alphas: [u8; 64] = [0; 64]
+        let cuts: [u8; 64] = [0; 64]
+        p.slab_in(mut c, r, ul, ur, ll, lr, ldy, rdy, mut alphas, mut cuts)
+    }
+}
+
+const WIDE: i64 = 62
+
+@cold
+priv fn Pen.wide(
+    mut p: Pen, mut c: chart.canvas.Canvas, r: Row, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64
+) {
+    let n = (chart.edge.ceil(lr) - (ul >> 16)).to_u64() + 2
+    let alphas: Vec<u8> = Vec.filled(n, 0u8)
+    let cuts: Vec<u8> = Vec.filled(n, 0u8)
+    p.slab_in(mut c, r, ul, ur, ll, lr, ldy, rdy, mut alphas, mut cuts)
+}
+
+priv fn Pen.slab_in(
+    mut p: Pen, mut c: chart.canvas.Canvas, r: Row, ul: i64, ur: i64, ll: i64, lr: i64, ldy: i64, rdy: i64,
+    mut alphas: [u8], mut cuts: [u8]
+) {
+    let x = ul >> 16
+    let n = (chart.edge.ceil(lr) - x).to_u64()
+    let one = chart.edge.ONE
+    for i in 0..n { alphas[i] = r.full.to_u8() }
+    let to = chart.edge.ceil(ll)
+    if x + 2 == to {
+        let first = (x << 16) + one - ul
+        let second = ll - ul - first
+        alphas[0] = less(alphas[0], r.full.wrapping_sub(corner(first, ldy)) & 255)
+        alphas[1] = less(alphas[1], corner(second, ldy))
+    } else {
+        below(mut cuts, ul - (x << 16), ll - (x << 16), ldy, r.full)
+        for i in 0..(to - x).to_u64() { alphas[i] = less(alphas[i], cuts[i].to_u32()) }
+    }
+    let from = ur >> 16
+    let end = chart.edge.ceil(lr)
+    if from + 2 == end {
+        let first = (from << 16) + one - ur
+        let second = lr - ur - first
+        alphas[n - 2] = less(alphas[n - 2], corner(first, rdy))
+        alphas[n - 1] = less(alphas[n - 1], r.full.wrapping_sub(corner(second, rdy)) & 255)
+    } else {
+        above(mut cuts, ur - (from << 16), lr - (from << 16), rdy, r.full)
+        for i in 0..(end - from).to_u64() {
+            let k = (from - x).to_u64() + i
+            alphas[k] = less(alphas[k], cuts[i].to_u32())
+        }
+    }
+    for i in 0..n {
+        let at = x + i.to_i64()
+        if p.masked || !r.direct {
+            p.share(mut c, r.y, at, alphas[i].to_u32())
+        } else {
+            p.column(mut c, at, r.y, 1, alphas[i].to_u32())
+        }
+    }
+}
+
+/// The part of a row between a left edge (ul above, ll below) and a right one (ur, lr).
+priv fn Pen.row(
+    mut p: Pen, mut c: chart.canvas.Canvas, r: Row, ul0: i64, ur0: i64, ll0: i64, lr0: i64, ldy: i64, rdy: i64
+) {
+    let ul = ul0
+    let ur = ur0
+    let ll = ll0
+    let lr = lr0
+    if ul > ur { return }
+    if ll > lr {
+        // The edges cross in this row. Meet halfway.
+        ll = (std.num.max(std.num.min(ul, ll), std.num.min(ur, lr)) + std.num.min(std.num.max(ul, ll), std.num.max(ur, lr))) / 2
+        lr = ll
+    }
+    if ul == ur && ll == lr { return }
+    if ul > ll { std.mem.swap(mut ul, mut ll) }
+    if ur > lr { std.mem.swap(mut ur, mut lr) }
+    let one = chart.edge.ONE
+    let a = chart.edge.ceil(ll) << 16
+    let b = ur >> 16 << 16
+    if a > b {
+        p.slab(mut c, r, ul, ur, ll, lr, ldy, rdy)
+        return
+    }
+    if ul < a {
+        let n = chart.edge.ceil(a - ul)
+        if n == 1 {
+            p.one(mut c, r, ul >> 16, trapezoid(a - ul, a - ll))
+        } else if n == 2 {
+            let first = a - one - ul
+            let second = ll - ul - first
+            p.two(mut c, r, ul >> 16, corner(first, ldy), r.full.wrapping_sub(corner(second, ldy)) & 255)
+        } else {
+            p.slab(mut c, r, ul, a, ll, a, ldy, chart.edge.MAX)
+        }
+    }
+    if a < b { p.inside(mut c, r, a >> 16, b - a >> 16) }
+    if lr > b {
+        let n = chart.edge.ceil(lr - b)
+        if n == 1 {
+            p.one(mut c, r, b >> 16, trapezoid(ur - b, lr - b))
+        } else if n == 2 {
+            let first = b + one - ur
+            let second = lr - ur - first
+            p.two(mut c, r, b >> 16, r.full.wrapping_sub(corner(first, rdy)) & 255, corner(second, rdy))
+        } else {
+            p.slab(mut c, r, b, ur, b, lr, chart.edge.MAX, rdy)
+        }
+    }
+}
+
+/// Whether the picture's edge cuts the outline, and where that edge is.
+@derive(Copy)
+priv struct Clip {
+    on: bool
+    left: f32
+    top: f32
+    right: f32
+    bottom: f32
+    cull: bool  // what lies past the right side can be dropped; two-edge outlines still need it
+}
+
+/// Keep an edge, or grow the last one when both are upright and touch.
+priv fn Pen.keep(mut p: Pen, e: chart.edge.Edge, cull: bool) {
+    let n = p.pool.len()
+    if n > 2 && e.dx == 0 && !e.curved {
+        let last = p.pool[n - 1]
+        if !last.curved && last.dx == 0 && e.x == last.x {
+            let near = 0x100
+            if e.winding == last.winding {
+                if e.lower_y == last.upper_y {
+                    last.upper_y = e.upper_y
+                    last.y = e.upper_y
+                    p.pool[n - 1] = last
+                    return
+                }
+                if (e.upper_y - last.lower_y).abs() < near {
+                    last.lower_y = e.lower_y
+                    p.pool[n - 1] = last
+                    return
+                }
+            } else if cull {
+                if (e.upper_y - last.upper_y).abs() < near {
+                    if (e.lower_y - last.lower_y).abs() < near {
+                        p.pool.truncate(n - 1)
+                        return
+                    }
+                    if e.lower_y < last.lower_y {
+                        last.upper_y = e.lower_y
+                    } else {
+                        last.upper_y = last.lower_y
+                        last.lower_y = e.lower_y
+                        last.winding = e.winding
+                    }
+                    last.y = last.upper_y
+                    p.pool[n - 1] = last
+                    return
+                }
+                if (e.lower_y - last.lower_y).abs() < near {
+                    if e.upper_y > last.upper_y {
+                        last.lower_y = e.upper_y
+                    } else {
+                        last.lower_y = last.upper_y
+                        last.upper_y = e.upper_y
+                        last.y = e.upper_y
+                        last.winding = e.winding
+                    }
+                    p.pool[n - 1] = last
+                    return
+                }
+            }
+        }
+    }
+    p.pool.push(e)
+}
+
+priv fn Pen.line(mut p: Pen, ax: f32, ay: f32, bx: f32, by: f32, cull: bool) {
+    if chart.edge.line(ax, ay, bx, by) is .Some(e) { p.keep(e, cull) }
+}
+
+priv fn Pen.clip_line(mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, clip: Clip) {
+    if !clip.on {
+        p.line(a.x, a.y, b.x, b.y, clip.cull)
+        return
+    }
+    let falls = a.y < b.y
+    let hi = if falls { a } else { b }
+    let lo = if falls { b } else { a }
+    if lo.y <= clip.top || hi.y >= clip.bottom { return }
+    if hi.y < clip.top { hi = chart.path.Pt { x: chart.path.across(a, b, clip.top), y: clip.top } }
+    if lo.y > clip.bottom { lo = chart.path.Pt { x: chart.path.across(a, b, clip.bottom), y: clip.bottom } }
+    let s = if falls { hi } else { lo }
+    let e = if falls { lo } else { hi }
+    let ahead = a.x < b.x
+    let l = if ahead { s } else { e }
+    let r = if ahead { e } else { s }
+    if r.x <= clip.left {
+        p.line(clip.left, s.y, clip.left, e.y, clip.cull)
+        return
+    }
+    if l.x >= clip.right {
+        if !clip.cull { p.line(clip.right, s.y, clip.right, e.y, clip.cull) }
+        return
+    }
+    let pts: [chart.path.Pt; 4] = [l; 4]
+    let n: u64 = 1
+    if l.x < clip.left {
+        pts[0] = chart.path.Pt { x: clip.left, y: l.y }
+        pts[1] = chart.path.Pt { x: clip.left, y: chart.path.down(s, e, clip.left) }
+        n = 2
+    }
+    if r.x > clip.right {
+        pts[n] = chart.path.Pt { x: clip.right, y: chart.path.down(s, e, clip.right) }
+        pts[n + 1] = chart.path.Pt { x: clip.right, y: r.y }
+        n += 2
+    } else {
+        pts[n] = r
+        n += 1
+    }
+    for i in 1..n {
+        let from = if ahead { pts[i - 1] } else { pts[n - i] }
+        let to = if ahead { pts[i] } else { pts[n - i - 1] }
+        p.line(from.x, from.y, to.x, to.y, clip.cull)
+    }
+}
+
+/// Where a / b falls strictly between 0 and 1.
+priv fn unit(a: f32, b: f32) -> Option<f32> {
+    let n = if a < 0.0 { 0.0 - a } else { a }
+    let d = if a < 0.0 { 0.0 - b } else { b }
+    if d == 0.0 || n == 0.0 || n >= d { return .None }
+    let r = n / d
+    if r > 0.0 && r < 1.0 { .Some(r) } else { .None }
+}
+
+@inline
+priv fn mix(a: chart.path.Pt, b: chart.path.Pt, t: f32) -> chart.path.Pt {
+    chart.path.Pt { x: (b.x - a.x) * t + a.x, y: (b.y - a.y) * t + a.y }
+}
+
+@inline
+priv fn turns(a: f32, b: f32, c: f32) -> bool {
+    let ab = a - b
+    let bc = if ab < 0.0 { c - b } else { b - c }
+    ab == 0.0 || bc < 0.0
+}
+
+priv fn Pen.curve(mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, c: chart.path.Pt, clip: Clip) {
+    if clip.on {
+        let top = std.f64.min(std.f64.min(a.y.to_f64(), b.y.to_f64()), c.y.to_f64()).to_f32()
+        let bottom = std.f64.max(std.f64.max(a.y.to_f64(), b.y.to_f64()), c.y.to_f64()).to_f32()
+        if top >= clip.bottom || bottom <= clip.top { return }
+    }
+    let mid = b
+    if turns(a.y, b.y, c.y) {
+        if unit(a.y - b.y, a.y - b.y - b.y + c.y) is .Some(t) {
+            let ab = mix(a, b, t)
+            let bc = mix(b, c, t)
+            let top = mix(ab, bc, t)
+            ab.y = top.y
+            bc.y = top.y
+            p.falling(a, ab, top, clip)
+            p.falling(top, bc, c, clip)
+            return
+        }
+        mid.y = if (a.y - b.y).abs() < (b.y - c.y).abs() { a.y } else { c.y }
+    }
+    p.falling(a, mid, c, clip)
+}
+
+/// A curve that keeps going one way in y.
+priv fn Pen.falling(mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, c: chart.path.Pt, clip: Clip) {
+    if !clip.on {
+        if chart.edge.quad(a, b, c) is .Some(e) { p.keep(e, clip.cull) }
+        return
+    }
+    let mid = b
+    if turns(a.x, b.x, c.x) {
+        if unit(a.x - b.x, a.x - b.x - b.x + c.x) is .Some(t) {
+            let ab = mix(a, b, t)
+            let bc = mix(b, c, t)
+            let far = mix(ab, bc, t)
+            ab.x = far.x
+            bc.x = far.x
+            p.clip_curve(a, ab, far, clip)
+            p.clip_curve(far, bc, c, clip)
+            return
+        }
+        mid.x = if (a.x - b.x).abs() < (b.x - c.x).abs() { a.x } else { c.x }
+    }
+    p.clip_curve(a, mid, c, clip)
+}
+
+/// Where a curve that keeps going one way reaches `to`.
+priv fn reaches(c0: f32, c1: f32, c2: f32, to: f32) -> Option<f32> {
+    let a = c0 - c1 - c1 + c2
+    let b = 2.0 * (c1 - c0)
+    let c = c0 - to
+    if a == 0.0 { return unit(0.0 - c, b) }
+    let d = b.to_f64() * b.to_f64() - 4.0 * a.to_f64() * c.to_f64()
+    if d < 0.0 { return .None }
+    let r = d.sqrt().to_f32()
+    let q: f32 = if b < 0.0 { 0.0 - (b - r) / 2.0 } else { 0.0 - (b + r) / 2.0 }
+    let one = unit(q, a)
+    let two = unit(c, q)
+    if one is .Some(x) {
+        if two is .Some(y) { return .Some(if x > y { y } else { x }) }
+        return one
+    }
+    two
+}
+
+@inline
+priv fn no_less(v: f32, lo: f32) -> f32 { if v < lo { lo } else { v } }
+
+@inline
+priv fn no_more(v: f32, hi: f32) -> f32 { if v > hi { hi } else { v } }
+
+priv fn Pen.piece(mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, c: chart.path.Pt, back: bool, clip: Clip) {
+    let e = if back { chart.edge.quad(c, b, a) } else { chart.edge.quad(a, b, c) }
+    if e is .Some(v) { p.keep(v, clip.cull) }
+}
+
+priv fn Pen.wall(mut p: Pen, x: f32, y0: f32, y1: f32, back: bool, clip: Clip) {
+    if back { p.line(x, y1, x, y0, clip.cull) } else { p.line(x, y0, x, y1, clip.cull) }
+}
+
+priv fn Pen.clip_curve(mut p: Pen, from: chart.path.Pt, via: chart.path.Pt, to: chart.path.Pt, clip: Clip) {
+    let back = from.y > to.y
+    let a = if back { to } else { from }
+    let b = via
+    let c = if back { from } else { to }
+    if c.y <= clip.top || a.y >= clip.bottom { return }
+    if a.y < clip.top {
+        if reaches(a.y, b.y, c.y, clip.top) is .Some(t) {
+            let bc = mix(b, c, t)
+            a = mix(mix(a, b, t), bc, t)
+            a.y = clip.top
+            b = bc
+            b.y = no_less(b.y, clip.top)
+        } else {
+            a.y = no_less(a.y, clip.top)
+            b.y = no_less(b.y, clip.top)
+            c.y = no_less(c.y, clip.top)
+        }
+    }
+    if c.y > clip.bottom {
+        if reaches(a.y, b.y, c.y, clip.bottom) is .Some(t) {
+            let ab = mix(a, b, t)
+            c = mix(ab, mix(b, c, t), t)
+            c.y = clip.bottom
+            b = ab
+            b.y = no_more(b.y, clip.bottom)
+        } else {
+            a.y = no_more(a.y, clip.bottom)
+            b.y = no_more(b.y, clip.bottom)
+            c.y = no_more(c.y, clip.bottom)
+        }
+    }
+    if a.x > c.x {
+        std.mem.swap(mut a, mut c)
+        back = !back
+    }
+    if c.x <= clip.left {
+        p.wall(clip.left, a.y, c.y, back, clip)
+        return
+    }
+    if a.x >= clip.right {
+        if !clip.cull { p.wall(clip.right, a.y, c.y, back, clip) }
+        return
+    }
+    if a.x < clip.left {
+        if reaches(a.x, b.x, c.x, clip.left) is .Some(t) {
+            let bc = mix(b, c, t)
+            let cut = mix(mix(a, b, t), bc, t)
+            p.wall(clip.left, a.y, cut.y, back, clip)
+            a = cut
+            a.x = clip.left
+            b = bc
+            b.x = no_less(b.x, clip.left)
+        } else {
+            p.wall(clip.left, a.y, c.y, back, clip)
+            return
+        }
+    }
+    if c.x > clip.right {
+        if reaches(a.x, b.x, c.x, clip.right) is .Some(t) {
+            let ab = mix(a, b, t)
+            let cut = mix(ab, mix(b, c, t), t)
+            ab.x = no_more(ab.x, clip.right)
+            cut.x = clip.right
+            p.piece(a, ab, cut, back, clip)
+            p.wall(clip.right, cut.y, c.y, back, clip)
+        } else {
+            b.x = no_more(b.x, clip.right)
+            c.x = no_more(c.x, clip.right)
+            p.piece(a, b, c, back, clip)
+        }
+    } else {
+        p.piece(a, b, c, back, clip)
+    }
+}
+
+@inline
+priv fn between(a: f32, b: f32, c: f32) -> bool { (a - b) * (c - b) <= 0.0 }
+
+/// An arc as parabolas, each at most a quarter pixel off.
+priv fn Pen.arc(mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, c: chart.path.Pt, w: f32, clip: Clip) {
+    let k = (w - 1.0) / (4.0 * (2.0 + (w - 1.0)))
+    let x = k * (a.x - 2.0 * b.x + c.x)
+    let y = k * (a.y - 2.0 * b.y + c.y)
+    let error = (x * x + y * y).sqrt()
+    let level: u32 = 0
+    while level < 5 && error > 0.25 {
+        error *= 0.25
+        level += 1
+    }
+    p.halve(a, b, c, w, level, clip)
+}
+
+priv fn Pen.halve(
+    mut p: Pen, a: chart.path.Pt, b: chart.path.Pt, c: chart.path.Pt, w: f32, level: u32, clip: Clip
+) {
+    if level == 0 {
+        p.curve(a, b, c, clip)
+        return
+    }
+    let k = 1.0 / (1.0 + w)
+    let bx = w * b.x
+    let by = w * b.y
+    let ab = chart.path.Pt { x: (a.x + bx) * k, y: (a.y + by) * k }
+    let mid = chart.path.Pt { x: (a.x + (bx + bx) + c.x) * k * 0.5, y: (a.y + (by + by) + c.y) * k * 0.5 }
+    let bc = chart.path.Pt { x: (bx + c.x) * k, y: (by + c.y) * k }
+    if between(a.y, b.y, c.y) {
+        if !between(a.y, mid.y, c.y) { mid.y = if (mid.y - a.y).abs() < (mid.y - c.y).abs() { a.y } else { c.y } }
+        if !between(a.y, ab.y, mid.y) { ab.y = a.y }
+        if !between(mid.y, bc.y, c.y) { bc.y = c.y }
+    }
+    let half = (0.5 + w * 0.5).sqrt()
+    p.halve(a, ab, mid, half, level - 1, clip)
+    p.halve(mid, bc, c, half, level - 1, clip)
+}
+
+priv fn Pen.build(mut p: Pen, path: chart.path.Path, clip: Clip) {
+    p.pool.clear()
+    p.pool.push(chart.edge.Edge { x: chart.edge.MIN, upper_x: chart.edge.MIN, upper_y: chart.edge.MIN, lower_y: chart.edge.MIN, dy: chart.edge.MAX })
+    p.pool.push(chart.edge.Edge { x: chart.edge.MAX, upper_x: chart.edge.MAX, upper_y: chart.edge.MAX, lower_y: chart.edge.MAX, dy: chart.edge.MAX })
+    let start = chart.path.Pt { x: 0.0, y: 0.0 }
+    let at = start
+    let open = false
+    let i: u64 = 0
+    let w: u64 = 0
+    for v in path.verbs {
+        let to = path.pts[i]
+        match v {
+            .Move => {
+                if open { p.clip_line(at, start, clip) }
+                open = false
+                start = to
+                at = to
+                i += 1
+            }
+            .Line => {
+                p.clip_line(at, to, clip)
+                at = to
+                open = true
+                i += 1
+            }
+            .Quad => {
+                let end = path.pts[i + 1]
+                p.curve(at, to, end, clip)
+                at = end
+                open = true
+                i += 2
+            }
+            .Conic => {
+                let end = path.pts[i + 1]
+                p.arc(at, to, end, path.weights[w], clip)
+                at = end
+                open = true
+                i += 2
+                w += 1
+            }
+        }
+    }
+    if open { p.clip_line(at, start, clip) }
+}
+
+/// Put the edges in the order the page meets them, and link them.
+priv fn Pen.sort(mut p: Pen) {
+    p.order.clear()
+    for i in 2..p.pool.len() { p.order.push(i) }
+    sort_edges(mut p.order, p.pool)
+    let was = chart.edge.HEAD
+    for i in p.order {
+        p.pool[was].next = i
+        p.pool[i].prev = was
+        was = i
+    }
+    p.pool[was].next = chart.edge.TAIL
+    p.pool[chart.edge.TAIL].prev = was
+}
+
+priv fn sort_edges(mut order: Vec<u64>, pool: [chart.edge.Edge]) {
+    order.sort_by { a, b =>
+        let e = pool[a]
+        let f = pool[b]
+        if e.upper_y != f.upper_y { e.upper_y.cmp(f.upper_y) } else if e.x != f.x { e.x.cmp(f.x) } else { e.dx.cmp(f.dx) }
+    }
+}
+
+priv fn Pen.smooth(p: Pen, l: u64, r: u64, cur: u64, stop: i64) -> bool {
+    let next = p.pool[cur]
+    if next.upper_y >= stop << 16 { return false }
+    let left = p.pool[l]
+    let right = p.pool[r]
+    if left.lower_y + chart.edge.ONE < right.lower_y { return left.smooth(next) }
+    if left.lower_y > right.lower_y + chart.edge.ONE { return right.smooth(next) }
+    let after = p.pool[next.next]
+    if after.upper_y >= stop << 16 { return false }
+    if after.upper_x < next.upper_x { std.mem.swap(mut next, mut after) }
+    left.smooth(next) && right.smooth(after)
+}
+
+/// An outline that only ever has one left and one right edge.
+priv fn Pen.walk_convex(mut p: Pen, mut c: chart.canvas.Canvas, stop: i64, lo: i64, hi: i64) {
+    let one = chart.edge.ONE
+    let l = p.pool[chart.edge.HEAD].next
+    let r = p.pool[l].next
+    let cur = p.pool[r].next
+    let y = std.num.max(p.pool[l].upper_y, p.pool[r].upper_y)
+    loop {
+        while p.pool[l].lower_y <= y || p.pool[r].lower_y <= y {
+            while p.pool[l].lower_y <= y {
+                if !p.pool[l].advance() {
+                    if p.pool[cur].upper_y >> 16 >= stop { return }
+                    l = cur
+                    cur = p.pool[cur].next
+                }
+            }
+            while p.pool[r].lower_y <= y {
+                if !p.pool[r].advance() {
+                    if p.pool[cur].upper_y >> 16 >= stop { return }
+                    r = cur
+                    cur = p.pool[cur].next
+                }
+            }
+            let was = y
+            y = std.num.max(y, std.num.max(p.pool[l].upper_y, p.pool[r].upper_y))
+            p.leave(mut c, was, y)
+        }
+        if y >> 16 >= stop { return }
+        p.pool[l].go(y)
+        p.pool[r].go(y)
+        let a = p.pool[l]
+        let b = p.pool[r]
+        if a.x > b.x || (a.x == b.x && a.dx > b.dx) {
+            std.mem.swap(mut l, mut r)
+            std.mem.swap(mut a, mut b)
+        }
+        let bottom = std.num.min(a.lower_y, b.lower_y)
+        if p.smooth(l, r, cur, stop) { bottom = chart.edge.ceil(bottom) << 16 }
+        bottom = std.num.min(bottom, stop << 16)
+        let left = std.num.clamp(a.x, lo, hi)
+        let right = std.num.clamp(b.x, lo, hi)
+        if a.dx == 0 && b.dx == 0 {
+            p.upright(mut c, y, bottom, left, right)
+            y = bottom
+        } else {
+            let half = one >> 5
+            let mask = 0 - (one >> 4)
+            left += half
+            right += half
+            let min_x = lo + half
+            let max_x = hi + half
+            let count = chart.edge.ceil(bottom) - (y >> 16)
+            while count > 0 {
+                let next = if count > 1 { chart.edge.ceil(y + 1) << 16 } else { bottom }
+                count -= 1
+                let dy = next - y
+                let next_left = std.num.clamp(chart.edge.clip32(left + chart.edge.mul(a.dx, dy)), min_x, max_x)
+                let next_right = std.num.clamp(chart.edge.clip32(right + chart.edge.mul(b.dx, dy)), min_x, max_x)
+                let full = fixed_alpha(dy)
+                let row = Row { y: y >> 16, full, direct: full == 255 }
+                p.row(mut c, row, left & mask, right & mask, next_left & mask, next_right & mask, a.dy, b.dy)
+                p.leave(mut c, y, next)
+                left = next_left
+                right = next_right
+                y = next
+            }
+            left -= half
+            right -= half
+        }
+        p.pool[l].x = left
+        p.pool[r].x = right
+        p.pool[l].y = y
+        p.pool[r].y = y
+    }
+}
+
+/// The part between two upright edges.
+priv fn Pen.upright(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, bottom: i64, left: i64, right: i64) {
+    let full_left = chart.edge.ceil(left)
+    let full_right = right >> 16
+    let part_left = (full_left << 16) - left
+    let part_right = right - (full_right << 16)
+    let full_top = chart.edge.ceil(y)
+    let full_bottom = bottom >> 16
+    let part_top = (full_top << 16) - y
+    let part_bottom = bottom - (full_bottom << 16)
+    if full_top > full_bottom {
+        part_top -= chart.edge.ONE - part_bottom
+        part_bottom = 0
+    }
+    if full_right >= full_left {
+        if part_top > 0 {
+            if part_left > 0 { p.add(mut c, full_left - 1, full_top - 1, 1, fixed_alpha(chart.edge.mul(part_top, part_left))) }
+            p.add(mut c, full_left, full_top - 1, full_right - full_left, fixed_alpha(part_top))
+            if part_right > 0 { p.add(mut c, full_right, full_top - 1, 1, fixed_alpha(chart.edge.mul(part_top, part_right))) }
+            p.leave(mut c, y, y + part_top)
+        }
+        let a = fixed_alpha(part_left)
+        let b = fixed_alpha(part_right)
+        if full_bottom > full_top && (full_right > full_left || a > 0 || b > 0) {
+            p.column(mut c, full_left - 1, full_top, full_bottom - full_top, a)
+            p.solid(mut c, full_left, full_top, full_right - full_left, full_bottom - full_top)
+            p.column(mut c, full_right, full_top, full_bottom - full_top, b)
+        }
+        if part_bottom > 0 {
+            if part_left > 0 { p.add(mut c, full_left - 1, full_bottom, 1, fixed_alpha(chart.edge.mul(part_bottom, part_left))) }
+            p.add(mut c, full_left, full_bottom, full_right - full_left, fixed_alpha(part_bottom))
+            if part_right > 0 { p.add(mut c, full_right, full_bottom, 1, fixed_alpha(chart.edge.mul(part_bottom, part_right))) }
+        }
+    } else if right > left {
+        let w = right - left
+        if part_top > 0 {
+            p.add(mut c, full_left - 1, full_top - 1, 1, fixed_alpha(chart.edge.mul(part_top, w)))
+            p.leave(mut c, y, y + part_top)
+        }
+        if full_bottom > full_top { p.column(mut c, full_left - 1, full_top, full_bottom - full_top, fixed_alpha(w)) }
+        if part_bottom > 0 { p.add(mut c, full_left - 1, full_bottom, 1, fixed_alpha(chart.edge.mul(part_bottom, w))) }
+    }
+}
+
+@inline
+priv fn sooner(y: i64, now: i64, next: i64) -> i64 { if y > now && y < next { y } else { next } }
+
+priv const QUARTER: i64 = 16384
+
+priv fn Pen.crossing(p: Pen, e: u64, now: i64, next: i64) -> i64 {
+    let b = p.pool[e]
+    if b.prev != chart.edge.HEAD && p.pool[b.prev].x + p.pool[b.prev].dx > b.x + b.dx { now + QUARTER } else { next }
+}
+
+priv fn Pen.crossing_next(p: Pen, e: u64, now: i64, next: i64) -> i64 {
+    let a = p.pool[e]
+    if a.next != chart.edge.TAIL && a.x + a.dx > p.pool[a.next].x + p.pool[a.next].dx { now + QUARTER } else { next }
+}
+
+priv fn Pen.unlink(mut p: Pen, e: u64) {
+    let prev = p.pool[e].prev
+    let next = p.pool[e].next
+    p.pool[prev].next = next
+    p.pool[next].prev = prev
+}
+
+priv fn Pen.link_after(mut p: Pen, e: u64, after: u64) {
+    let next = p.pool[after].next
+    p.pool[e].prev = after
+    p.pool[e].next = next
+    p.pool[next].prev = e
+    p.pool[after].next = e
+}
+
+priv fn Pen.back_to(p: Pen, from: u64, x: i64) -> u64 {
+    let at = from
+    while at != chart.edge.HEAD && p.pool[at].x > x { at = p.pool[at].prev }
+    at
+}
+
+/// Bring in the edges that start at `y`. Answers the next height where anything changes.
+priv fn Pen.enter(mut p: Pen, first: u64, y: i64, soon: i64) -> i64 {
+    let e = first
+    let next = soon
+    if p.pool[e].upper_y > y { return sooner(p.pool[e].upper_y, y, next) }
+    let prev = p.pool[e].prev
+    if p.pool[prev].x <= p.pool[e].x {
+        while p.pool[e].upper_y <= y {
+            next = p.crossing(e, y, next)
+            next = sooner(p.pool[e].lower_y, y, next)
+            e = p.pool[e].next
+        }
+        return sooner(p.pool[e].upper_y, y, next)
+    }
+    let start = p.back_to(prev, p.pool[e].x)
+    loop {
+        let after = p.pool[e].next
+        let placed = false
+        while !placed {
+            let to = p.pool[start].next
+            if to == e {
+                placed = true
+            } else if p.pool[to].x >= p.pool[e].x {
+                p.unlink(e)
+                p.link_after(e, start)
+                placed = true
+            } else {
+                start = to
+            }
+        }
+        next = p.crossing(e, y, next)
+        next = p.crossing_next(e, y, next)
+        next = sooner(p.pool[e].lower_y, y, next)
+        start = e
+        e = after
+        if p.pool[e].upper_y > y { break }
+    }
+    sooner(p.pool[e].upper_y, y, next)
+}
+
+priv fn Pen.close_by(p: Pen, prev: u64, next: u64, lower: i64) -> bool {
+    p.pool[next].upper_y < lower && p.pool[prev].x + chart.edge.ONE >= p.pool[next].x - p.pool[next].dx.abs()
+}
+
+/// Any outline, filled where the winding number isn't zero.
+priv fn Pen.walk(mut p: Pen, mut c: chart.canvas.Canvas, start: i64, stop: i64, lo: i64, hi: i64, simple: bool) {
+    let head = chart.edge.HEAD
+    p.pool[head].x = lo
+    p.pool[head].upper_x = lo
+    p.pool[chart.edge.TAIL].x = hi
+    p.pool[chart.edge.TAIL].upper_x = hi
+    let y = std.num.max(p.pool[p.pool[head].next].upper_y, start << 16)
+    let soon = chart.edge.MAX
+    let e = p.pool[head].next
+    while p.pool[e].upper_y <= y {
+        p.pool[e].go(y)
+        soon = sooner(p.pool[e].lower_y, y, soon)
+        e = p.pool[e].next
+    }
+    soon = sooner(p.pool[e].upper_y, y, soon)
+    loop {
+        let winding: i64 = 0
+        let prev_x = p.pool[head].x
+        let next = std.num.min(soon, chart.edge.ceil(y + 1) << 16)
+        let cur = p.pool[head].next
+        let left_edge = head
+        let left = lo
+        let left_dy: i64 = 0
+        let prev_right = lo >> 16
+        soon = chart.edge.MAX
+        let shift: i64 = 0
+        if next - y & QUARTER != 0 {
+            shift = 2
+            next = y + QUARTER
+        } else if next - y & QUARTER * 2 != 0 {
+            shift = 1
+        }
+        let full = fixed_alpha(next - y)
+        while p.pool[cur].upper_y <= y {
+            let was_in = winding != 0
+            winding += p.pool[cur].winding
+            if was_in && winding == 0 {
+                let right = std.num.min(hi, p.pool[cur].x)
+                p.pool[cur].go_part(next, shift)
+                let next_left = std.num.max(lo, p.pool[left_edge].x)
+                let next_right = std.num.min(hi, p.pool[cur].x)
+                let direct = full == 255 && !(prev_right > left >> 16 || prev_right > p.pool[left_edge].x >> 16)
+                    && !p.close_by(cur, p.pool[cur].next, next)
+                let row = Row { y: y >> 16, full, direct }
+                p.row(mut c, row, left, right, next_left, next_right, left_dy, p.pool[cur].dy)
+                prev_right = chart.edge.ceil(std.num.max(right, p.pool[cur].x))
+            } else {
+                if !was_in && winding != 0 {
+                    left = std.num.max(p.pool[cur].x, lo)
+                    left_dy = p.pool[cur].dy
+                    left_edge = cur
+                }
+                p.pool[cur].go_part(next, shift)
+            }
+            let after = p.pool[cur].next
+            while p.pool[cur].lower_y <= next && p.pool[cur].left > 0 {
+                p.pool[cur].keep()
+                if !p.pool[cur].advance() { break }
+            }
+            if p.pool[cur].lower_y <= next {
+                p.unlink(cur)
+            } else {
+                soon = sooner(p.pool[cur].lower_y, next, soon)
+                let x = p.pool[cur].x
+                if x < prev_x {
+                    let place = p.back_to(p.pool[cur].prev, x)
+                    if p.pool[place].next != cur {
+                        p.unlink(cur)
+                        p.link_after(cur, place)
+                    }
+                } else {
+                    prev_x = x
+                }
+                if !simple { soon = p.crossing(cur, next, soon) }
+            }
+            cur = after
+        }
+        if winding != 0 {
+            let near = p.close_by(p.pool[left_edge].prev, left_edge, next)
+            let row = Row { y: y >> 16, full, direct: full == 255 && !near }
+            p.row(mut c, row, left, hi, std.num.max(lo, p.pool[left_edge].x), hi, left_dy, 0)
+        }
+        p.leave(mut c, y, next)
+        y = next
+        if y >= stop << 16 { return }
+        soon = p.enter(cur, y, soon)
+    }
+}
+
+/// Skia's limits for a shape small enough to gather in one mask.
+pub fn small(f: Frame) -> bool { f.right - f.left <= 32 && (f.right - f.left + 3 >> 2 << 2) * (f.bottom - f.top) <= 1024 }
+
+/// Paint the outline onto the canvas's current area.
+pub fn Pen.fill(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path, over: u32) {
+    let f = Frame.of(path)
+    if f.left >= f.right || f.top >= f.bottom || over >> 24 == 0 { return }
+    let w = c.area.w.to_i64()
+    let h = c.area.h.to_i64()
+    if f.left >= w || f.top >= h || f.right <= 0 || f.bottom <= 0 { return }
+    p.over = over
+    if small(f) {
+        p.gather(mut c, path, f, Frame { left: 0, top: 0, right: w, bottom: h })
+        c.mask(f.left.to_i32(), f.top.to_i32(), p.w.to_i32(), p.h.to_i32(), p.cover, over)
+    } else {
+        let convex = path.convex()
+        let inside = f.left >= 0 && f.top >= 0 && f.right <= w && f.bottom <= h
+        p.masked = false
+        p.cut = f.left < 0 || f.right > w
+        p.sum = !convex
+        p.left = std.num.max(f.left, 0)
+        p.top = std.num.max(f.top, 0)
+        p.w = std.num.min(f.right, w) - p.left
+        p.h = std.num.min(f.bottom, h) - p.top
+        p.y = p.top - 1
+        p.from = MAX_X
+        p.to = 0
+        p.cover.clear()
+        p.cover.resize_u8(p.w.to_u64(), 0u8)
+        let clip = Clip { on: !inside, left: 0.0, top: 0.0, right: w.to_f32(), bottom: h.to_f32(), cull: !convex }
+        p.build(path, clip)
+        if p.pool.len() > 2 {
+            p.sort()
+            let top = std.num.max(f.top, 0)
+            let bottom = std.num.min(f.bottom, h)
+            if convex && p.pool.len() >= 4 {
+                p.walk_convex(mut c, bottom, 0, w << 16)
+            } else {
+                p.walk(mut c, top, bottom, 0, w << 16, path.pts.len().to_i64() > (bottom - top) * 2)
+            }
+            p.flush(mut c)
+        }
+    }
+}
+
+/// Gather the outline's coverage in `p.cover`, `f` wide and high. Nothing outside `bounds` counts.
+priv fn Pen.gather(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path, f: Frame, bounds: Frame) {
+    let convex = path.convex()
+    let inside = f.left >= bounds.left && f.top >= bounds.top && f.right <= bounds.right && f.bottom <= bounds.bottom
+    p.masked = true
+    p.sum = false
+    p.left = f.left
+    p.top = f.top
+    p.w = f.right - f.left
+    p.h = f.bottom - f.top
+    p.cover.clear()
+    p.cover.resize_u8((p.w * p.h).to_u64(), 0u8)
+    let clip = Clip {
+        on: !inside, left: bounds.left.to_f32(), top: bounds.top.to_f32(), right: bounds.right.to_f32()
+        bottom: bounds.bottom.to_f32(), cull: !convex
+    }
+    p.build(path, clip)
+    if p.pool.len() <= 2 { return }
+    p.sort()
+    let lo = std.num.max(f.left, bounds.left) << 16
+    let hi = std.num.min(f.right, bounds.right) << 16
+    let top = std.num.max(f.top, bounds.top)
+    let bottom = std.num.min(f.bottom, bounds.bottom)
+    if convex && p.pool.len() >= 4 {
+        p.walk_convex(mut c, bottom, lo, hi)
+    } else {
+        p.walk(mut c, top, bottom, lo, hi, path.pts.len().to_i64() > (bottom - top) * 2)
+    }
+}
+
+/// The outline's coverage on its own, `f` wide and high.
+pub fn Pen.shape(mut p: Pen, mut c: chart.canvas.Canvas, path: chart.path.Path, f: Frame) -> Vec<u8> {
+    if f.left >= f.right || f.top >= f.bottom { return [] }
+    p.gather(mut c, path, f, f)
+    std.mem.take(mut p.cover)
+}

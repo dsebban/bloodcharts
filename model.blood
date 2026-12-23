@@ -1,0 +1,173 @@
+/// What a chart holds. Names and defaults follow Lightweight Charts 5.1.0.
+namespace chart
+
+@derive(Copy, Eq)
+pub enum LineStyle {
+    Solid
+    Dotted
+    Dashed
+    LargeDashed
+    SparseDotted
+}
+
+@derive(Copy, Eq)
+pub enum LineType {
+    Simple
+    WithSteps
+}
+
+@derive(Copy, Eq)
+pub enum ScaleMode {
+    Normal
+    Logarithmic
+    Percentage
+    IndexedTo100
+}
+
+@derive(Copy)
+pub struct GridLines {
+    pub color: chart.canvas.Color = chart.canvas.Color { r: 0xd6, g: 0xdc, b: 0xde }
+    pub style: LineStyle = .Solid
+    pub visible: bool = true
+}
+
+const EDGE: chart.canvas.Color = chart.canvas.Color { r: 0x2b, g: 0x2b, b: 0x43 }
+
+@derive(Copy)
+pub struct PriceScaleOptions {
+    pub visible: bool = true
+    pub mode: ScaleMode = .Normal
+    pub inverted: bool = false
+    pub border_visible: bool = true
+    pub border_color: chart.canvas.Color = EDGE
+    pub entire_text_only: bool = false
+    pub ticks_visible: bool = false
+    pub margin_top: f64 = 0.2
+    pub margin_bottom: f64 = 0.1
+    pub minimum_width: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct TimeScaleOptions {
+    pub visible: bool = true
+    pub right_offset: f64 = 0.0
+    pub bar_spacing: f64 = 6.0
+    pub min_bar_spacing: f64 = 0.5
+    pub max_bar_spacing: f64 = 0.0
+    pub border_visible: bool = true
+    pub border_color: chart.canvas.Color = EDGE
+    pub time_visible: bool = false
+    pub seconds_visible: bool = true
+    pub ticks_visible: bool = false
+    pub minimum_height: f64 = 0.0
+    pub bold_labels: bool = true
+}
+
+@derive(Copy)
+pub struct Options {
+    pub background: chart.canvas.Color = chart.canvas.Color { r: 255, g: 255, b: 255 }
+    pub text_color: chart.canvas.Color = chart.canvas.Color { r: 0x19, g: 0x19, b: 0x19 }
+    pub font_size: u32 = 12
+    pub vert_lines: GridLines = GridLines { }
+    pub horz_lines: GridLines = GridLines { }
+    pub price_scale: PriceScaleOptions = PriceScaleOptions { }
+    pub time_scale: TimeScaleOptions = TimeScaleOptions { }
+    pub crosshair_labels: bool = true  // a crosshair can show a price label, so the price scale keeps room for one
+}
+
+/// One bar. A line, area or histogram point repeats its value four times.
+@derive(Copy)
+pub struct Bar {
+    pub time: i64  // seconds since 1970, UTC
+    pub open: f64
+    pub high: f64
+    pub low: f64
+    pub close: f64
+    pub color: Option<chart.canvas.Color> = .None
+}
+
+pub fn point(time: i64, value: f64) -> Bar { Bar { time, open: value, high: value, low: value, close: value } }
+
+@derive(Copy)
+pub struct Colors {
+    pub up: chart.canvas.Color
+    pub down: chart.canvas.Color
+}
+
+@derive(Copy)
+pub enum Style {
+    Bars { colors: Colors, open_visible: bool, thin: bool }
+    Candles { body: Colors, border: Colors, wick: Colors, border_visible: bool, wick_visible: bool }
+    Line { color: chart.canvas.Color, width: u32, dash: LineStyle, shape: LineType }
+    Histogram { color: chart.canvas.Color, base: f64 }
+}
+
+@derive(Copy, Eq)
+pub enum Position {
+    AboveBar
+    BelowBar
+    InBar
+    AtPriceTop
+    AtPriceBottom
+    AtPriceMiddle
+}
+
+@derive(Copy, Eq)
+pub enum Shape {
+    Circle
+    Square
+    ArrowUp
+    ArrowDown
+}
+
+pub struct Marker {
+    pub time: i64
+    pub position: Position
+    pub shape: Shape
+    pub color: chart.canvas.Color
+    pub text: str = ""
+    pub size: f64 = 1.0
+    pub price: f64 = 0.0
+}
+
+/// A level line across the pane, without a label on the price scale.
+@derive(Copy)
+pub struct PriceLine {
+    pub price: f64
+    pub color: chart.canvas.Color
+    pub width: u32 = 1
+    pub dash: LineStyle = .Solid
+}
+
+pub struct Series {
+    pub style: Style
+    pub bars: Vec<Bar>  // in time order, one for each time
+    pub markers: Vec<Marker> = []
+    pub markers_autoscale: bool = true
+    pub price_lines: Vec<PriceLine> = []
+    pub autoscale: bool = true
+    pub precision: u32 = 2
+    pub min_move: f64 = 0.01
+}
+
+@derive(Copy)
+pub struct Range {
+    pub from: f64
+    pub to: f64
+}
+
+/// What part of the bars the picture shows.
+@derive(Copy)
+pub enum View {
+    Latest
+    Fit
+    Bars(Range)  // bar numbers from 0; fractions and numbers outside the data are fine
+}
+
+pub struct Chart {
+    pub width: u32
+    pub height: u32
+    pub options: Options = Options { }
+    pub series: Vec<Series> = []
+    pub view: View = .Latest
+}

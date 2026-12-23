@@ -1,0 +1,254 @@
+/// The pixels, and Skia's rules for putting a colour on them.
+namespace chart.canvas
+
+/// A CSS colour: straight alpha, 0 to 255.
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8 = 255
+}
+
+/// Read #rgb, #rrggbb, #rrggbbaa, rgb(...) or rgba(...).
+pub fn Color.parse(s: str) -> Option<Color> {
+    let b = std.bytes.of_str(s)
+    if b.len() > 0 && b[0] == '#' {
+        let n: Vec<u8> = []
+        for c in b[1..] {
+            n.push(if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None })
+        }
+        return match n.len() {
+            3 => .Some(Color { r: n[0] * 17, g: n[1] * 17, b: n[2] * 17 })
+            6 => .Some(Color { r: n[0] * 16 + n[1], g: n[2] * 16 + n[3], b: n[4] * 16 + n[5] })
+            8 => .Some(Color { r: n[0] * 16 + n[1], g: n[2] * 16 + n[3], b: n[4] * 16 + n[5], a: n[6] * 16 + n[7] })
+            _ => .None
+        }
+    }
+    if !s.ends_with(")") { return .None }
+    let skip: u64 = if s.starts_with("rgba(") { 5 } else if s.starts_with("rgb(") { 4 } else { return .None }
+    let inside = s[skip..s.len() - 1].clone()
+    let v: Vec<f64> = []
+    for part in inside.split(",") {
+        let x = std.num.parse_f64(part.trim()) ?? std.f64.NAN
+        if !(x >= 0.0 && x <= 255.0) { return .None }
+        v.push(x)
+    }
+    if v.len() < 3 || v.len() > 4 { return .None }
+    let a = if v.len() == 4 { std.f64.min(v[3], 1.0) } else { 1.0 }
+    .Some(Color { r: v[0].to_u8(), g: v[1].to_u8(), b: v[2].to_u8(), a: (a * 255.0 + 0.5).floor().to_u8() })
+}
+
+/// Red in the low byte and alpha in the high one, each channel already multiplied by alpha.
+pub fn Color.premultiplied(c: Color) -> u32 {
+    let by = fn_mul255(c.r, c.a) | (fn_mul255(c.g, c.a) << 8) | (fn_mul255(c.b, c.a) << 16)
+    by | (c.a.to_u32() << 24)
+}
+
+/// a * b / 255, rounded.
+priv fn fn_mul255(a: u8, b: u8) -> u32 {
+    let p = a.to_u32() * b.to_u32() + 128
+    (p + (p >> 8)) >> 8
+}
+
+const ODD: u32 = 0x00ff_00ff
+
+/// Every channel times s / 256.
+@inline
+pub fn scaled(px: u32, s: u32) -> u32 {
+    (((px & ODD).wrapping_mul(s) >> 8) & ODD) | (((px >> 8) & ODD).wrapping_mul(s) & 0xff00_ff00)
+}
+
+/// `over` drawn on `px`; both premultiplied.
+@inline
+pub fn blend(px: u32, over: u32) -> u32 { over.wrapping_add(scaled(px, 256 - (over >> 24))) }
+
+const BLACK: u32 = 0xff00_0000
+
+/// Skia blends two neighbouring edge pixels by another rounding than single ones, and black by a third.
+@inline
+pub fn blend_pair(px: u32, over: u32, cover: u8) -> u32 {
+    let c = cover.to_u32()
+    if over == BLACK {
+        (c << 24).wrapping_add(scaled(px, 256 - c))
+    } else if over >> 24 == 255 {
+        let s = c + (c >> 7)
+        let odd = (over & ODD).wrapping_mul(s).wrapping_add((px & ODD).wrapping_mul(256 - s))
+        let even = ((over >> 8) & ODD).wrapping_mul(s).wrapping_add(((px >> 8) & ODD).wrapping_mul(256 - s))
+        ((odd >> 8) & ODD) | (even & 0xff00_ff00)
+    } else {
+        let s = c + 1
+        let p = 0xffff - (over >> 24) * s
+        let d = (p + (p >> 8)) >> 8
+        let odd = (over & ODD).wrapping_mul(s).wrapping_add((px & ODD).wrapping_mul(d))
+        let even = ((over >> 8) & ODD).wrapping_mul(s).wrapping_add(((px >> 8) & ODD).wrapping_mul(d))
+        ((odd >> 8) & ODD) | (even & 0xff00_ff00)
+    }
+}
+
+/// Part of the picture with its own origin. Nothing drawn through it lands outside.
+@derive(Copy, Eq)
+pub struct Area {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Whether the area lies on a canvas of this size.
+pub fn Area.within(a: Area, w: u32, h: u32) -> bool {
+    a.x >= 0 && a.y >= 0 && a.w >= 0 && a.h >= 0
+        && a.x.to_i64() + a.w.to_i64() <= w.to_i64() && a.y.to_i64() + a.h.to_i64() <= h.to_i64()
+}
+
+pub struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub px: Vec<u8>  // red, green, blue, alpha; rows from the top
+    pub area: Area
+}
+
+pub const MAX_SIDE: u32 = 16384
+
+pub fn Canvas.new(w: u32, h: u32) -> Canvas requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE {
+    let area = Area { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
+    Canvas { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8), area }
+}
+
+/// Draw in this area from now on. It must lie on the canvas.
+pub fn Canvas.enter(mut c: Canvas, area: Area)
+    requires area.within(c.w, c.h) {
+    c.area = area
+}
+
+/// Where a pixel of the area starts in `px`.
+@inline
+priv fn Canvas.at(c: Canvas, x: i32, y: i32) -> u64 {
+    ((c.area.y + y).to_u64() * c.w.to_u64() + (c.area.x + x).to_u64()) * 4
+}
+
+/// Fill whole pixels, x and y from the area's corner.
+pub fn Canvas.rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, over: u32) {
+    let left = std.num.max(x, 0)
+    let top = std.num.max(y, 0)
+    let right = std.num.min(x + w, c.area.w.to_i64())
+    let bottom = std.num.min(y + h, c.area.h.to_i64())
+    if left >= right || top >= bottom || over >> 24 == 0 { return }
+    let n = (right - left).to_u64()
+    let stride = c.w.to_u64() * 4
+    let at = c.at(left.to_i32(), top.to_i32())
+    for _ in top..bottom {
+        run(mut c.px, at, n, over)
+        at += stride
+    }
+}
+
+/// `n` pixels of one colour from byte `at`.
+priv fn run(mut px: [u8], at: u64, n: u64, over: u32) {
+    let i = at
+    let end = at + n * 4
+    if over >> 24 == 255 {
+        let v = std.simd.u32x8.splat(over)
+        while i + 32 <= end {
+            v.store(mut px, i)
+            i += 32
+        }
+        while i < end {
+            std.bytes.store_u32_le_slice(mut px, i, over)
+            i += 4
+        }
+    } else {
+        while i < end {
+            std.bytes.store_u32_le_slice(mut px, i, blend(std.bytes.load_u32_le(px, i), over))
+            i += 4
+        }
+    }
+}
+
+/// One row of pixels under the same coverage. The caller has clipped them to the area.
+pub fn Canvas.cover_run(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover: u8) {
+    if cover == 0 || n <= 0 { return }
+    let at = c.at(x, y)
+    run(mut c.px, at, n.to_u64(), if cover == 255 { over } else { scaled(over, cover.to_u32() + 1) })
+}
+
+/// Two pixels side by side, or one above the other when `down`.
+pub fn Canvas.cover_pair(mut c: Canvas, x: i32, y: i32, down: bool, over: u32, first: u8, second: u8) {
+    let at = c.at(x, y)
+    let next = at + (if down { c.w.to_u64() * 4 } else { 4 })
+    let a = blend_pair(std.bytes.load_u32_le(c.px, at), over, first)
+    let b = blend_pair(std.bytes.load_u32_le(c.px, next), over, second)
+    std.bytes.store_u32_le_slice(mut c.px, at, a)
+    std.bytes.store_u32_le_slice(mut c.px, next, b)
+}
+
+/// Draw a colour through a mask of coverages whose top left is at x, y. Parts outside the area are left out.
+pub fn Canvas.mask(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, cover: [u8], over: u32)
+    requires w >= 0 && h >= 0 {
+    let left = std.num.max(0 - x, 0)
+    let right = std.num.min(w, c.area.w - x)
+    let top = std.num.max(0 - y, 0)
+    let bottom = std.num.min(h, c.area.h - y)
+    if left >= right { return }
+    for row in top..bottom {
+        let from = row.to_u64() * w.to_u64()
+        let at = c.at(x + left, y + row)
+        for col in left..right {
+            let m = cover[from + col.to_u64()]
+            if m != 0 {
+                let was = std.bytes.load_u32_le(c.px, at)
+                std.bytes.store_u32_le_slice(mut c.px, at, blend(was, scaled(over, m.to_u32() + 1)))
+            }
+            at += 4
+        }
+    }
+}
+
+/// Fill a rectangle whose edges may fall inside pixels. Skia cuts them to 256ths of a pixel first.
+pub fn Canvas.soft_rect(mut c: Canvas, left: f64, top: f64, right: f64, bottom: f64, over: u32) {
+    let w = c.area.w.to_f64()
+    let h = c.area.h.to_f64()
+    let l = fixed(std.f64.max(left, 0.0))
+    let t = fixed(std.f64.max(top, 0.0))
+    let r = fixed(std.f64.min(right, w))
+    let b = fixed(std.f64.min(bottom, h))
+    if l >= r || t >= b { return }
+    let row = t >> 8
+    if row == b - 1 >> 8 {
+        c.soft_row(l, r, row, 1, b - t - 1, over)
+        return
+    }
+    if t & 255 != 0 {
+        c.soft_row(l, r, row, 1, 256 - (t & 255), over)
+        row += 1
+    }
+    let end = b >> 8
+    if end > row { c.soft_row(l, r, row, end - row, 255, over) }
+    if b & 255 != 0 { c.soft_row(l, r, end, 1, b & 255, over) }
+}
+
+@inline
+priv fn fixed(v: f64) -> i64 { ((v.to_f32() * 65536.0).to_i64()) >> 8 }
+
+@inline
+priv fn part(a: i64, share: i64) -> i64 { if a == 255 { share } else { a * share >> 8 } }
+
+/// Rows of a soft rectangle that share one coverage. Whole rows keep a side's full share; cut ones lose the rounding.
+priv fn Canvas.soft_row(mut c: Canvas, l: i64, r: i64, y: i64, rows: i64, a: i64, over: u32) {
+    let left = l >> 8
+    if left == r - 1 >> 8 {
+        c.cover_block(left, y, 1, rows, if a == 255 { r - l - 1 } else { a * (r - l) >> 8 }, over)
+        return
+    }
+    if l & 255 != 0 {
+        c.cover_block(left, y, 1, rows, part(a, 256 - (l & 255)), over)
+        left += 1
+    }
+    c.cover_block(left, y, (r >> 8) - left, rows, a, over)
+    if r & 255 != 0 { c.cover_block(r >> 8, y, 1, rows, part(a, r & 255), over) }
+}
+
+priv fn Canvas.cover_block(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, a: i64, over: u32) {
+    if w <= 0 { return }
+    for row in y..y + h { c.cover_run(x.to_i32(), row.to_i32(), w.to_i32(), over, a.to_u8()) }
+}

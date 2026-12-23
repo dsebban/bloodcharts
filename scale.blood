@@ -1,0 +1,482 @@
+/// Where prices and times go, and which of them get a label. Every step is in f64, as in JavaScript.
+namespace chart.scale
+
+/// JavaScript's Math.round: halves go up.
+@inline
+pub fn round(x: f64) -> f64 { (x + 0.5).floor() }
+
+/// The largest odd whole number that is at most the next one up from x.
+pub fn odd(x: f64) -> f64 {
+    let c = x.ceil()
+    if c % 2.0 == 0.0 { c - 1.0 } else { c }
+}
+
+pub fn even(x: f64) -> f64 {
+    let c = x.ceil()
+    if c % 2.0 != 0.0 { c - 1.0 } else { c }
+}
+
+// ---- time ----
+
+@derive(Copy)
+pub struct TimeScale {
+    pub width: f64
+    pub spacing: f64
+    pub offset: f64  // bars between the last one and the right edge
+    pub count: u64
+    pub base: i64    // the last bar's number
+}
+
+pub fn TimeScale.x(t: TimeScale, index: i64) -> f64 {
+    t.width - (t.base.to_f64() + t.offset - index.to_f64() + 0.5) * t.spacing - 1.0
+}
+
+/// The first and last bar numbers in view, both a little generous.
+pub fn TimeScale.visible(t: TimeScale) -> (i64, i64) {
+    let right = t.offset + t.base.to_f64()
+    let left = right - t.width / t.spacing + 1.0
+    (left.floor().to_i64(), right.ceil().to_i64())
+}
+
+priv fn TimeScale.settle(mut t: TimeScale) {
+    let few = std.num.min(t.count, 2).to_f64()
+    let least = 0.0 - t.base.to_f64() - 1.0 + few
+    if t.count > 0 && t.offset < least { t.offset = least }
+    let most = t.width / t.spacing - few
+    if t.offset > most { t.offset = most }
+}
+
+pub fn TimeScale.set_spacing(mut t: TimeScale, spacing: f64, o: chart.TimeScaleOptions) {
+    let most = if o.max_bar_spacing > 0.0 { o.max_bar_spacing } else { t.width * 0.5 }
+    t.spacing = std.f64.min(std.f64.max(spacing, o.min_bar_spacing), most)
+}
+
+pub fn TimeScale.resize(mut t: TimeScale, width: f64, o: chart.TimeScaleOptions) {
+    t.width = width
+    let spacing = t.spacing
+    t.set_spacing(spacing, o)
+    t.settle()
+}
+
+pub fn TimeScale.show(mut t: TimeScale, from: f64, to: f64, o: chart.TimeScaleOptions) {
+    let width = t.width
+    t.set_spacing(width / (to - from + 1.0), o)
+    t.offset = to - t.base.to_f64()
+    t.settle()
+}
+
+/// How much a bar's time stands out from the one before.
+pub const DAY: u32 = 50
+pub const HOUR: u32 = 30
+
+@derive(Copy)
+priv struct Step {
+    seconds: i64
+    weight: u32
+}
+
+const STEPS: [Step; 8] = [
+    Step { seconds: 43200, weight: 33 }, Step { seconds: 21600, weight: 32 }, Step { seconds: 10800, weight: 31 },
+    Step { seconds: 3600, weight: HOUR }, Step { seconds: 1800, weight: 22 }, Step { seconds: 300, weight: 21 },
+    Step { seconds: 60, weight: 20 }, Step { seconds: 1, weight: 10 }
+]
+
+@inline
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - (0 - a + b - 1) / b } }
+
+/// A year, month and day.
+pub fn civil(time: i64) -> (i64, i64, i64) {
+    let z = floor_div(time, 86400) + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// The start of a day, UTC.
+pub fn midnight(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    (era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468) * 86400
+}
+
+pub fn weight(time: i64, before: i64) -> u32 {
+    let days = floor_div(time, 86400)
+    if days != floor_div(before, 86400) {
+        let a = civil(time)
+        let b = civil(before)
+        return if a.0 != b.0 { 70 } else if a.1 != b.1 { 60 } else { DAY }
+    }
+    for s in STEPS {
+        if floor_div(time, s.seconds) != floor_div(before, s.seconds) { return s.weight }
+    }
+    0
+}
+
+pub fn weights(times: [i64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(times.len())
+    let n = times.len()
+    for i in 0..n {
+        if i > 0 {
+            out.push(weight(times[i], times[i - 1]))
+        } else if n > 1 {
+            let gap = ((times[n - 1] - times[0]).to_f64() / (n - 1).to_f64()).ceil().to_i64()
+            out.push(weight(times[0], times[0] - gap))
+        } else {
+            out.push(0)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct TimeMark {
+    pub index: i64
+    pub weight: u32
+}
+
+/// The bars to label: the weightiest first, and lighter ones only where they keep `apart` bars from every chosen one.
+pub fn time_marks(given: [u32], apart: i64) -> Vec<TimeMark> {
+    let kinds: Vec<u32> = []
+    for w in given {
+        if !kinds.contains(w) { kinds.push(w) }
+    }
+    kinds.sort()
+    let marks: Vec<TimeMark> = []
+    for k in 0..kinds.len() {
+        let w = kinds[kinds.len() - 1 - k]
+        let before = std.mem.replace(mut marks, [])
+        let at: u64 = 0
+        let left = FAR_LEFT
+        let right = FAR_RIGHT
+        for i in 0..given.len() {
+            if given[i] != w { continue }
+            let index = i.to_i64()
+            while at < before.len() {
+                let last = before[at]
+                if last.index >= index {
+                    right = last.index
+                    break
+                }
+                marks.push(last)
+                left = last.index
+                right = FAR_RIGHT
+                at += 1
+            }
+            if right - index >= apart && index - left >= apart {
+                marks.push(TimeMark { index, weight: w })
+                left = index
+            }
+        }
+        while at < before.len() {
+            marks.push(before[at])
+            at += 1
+        }
+    }
+    marks
+}
+
+const FAR_LEFT: i64 = -1_000_000_000_000
+const FAR_RIGHT: i64 = 1_000_000_000_000
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn push_two(mut s: str, v: i64) {
+    if v < 10 { s.push("0") }
+    s.push_i64(v)
+}
+
+pub fn time_label(time: i64, kind: u32, o: chart.TimeScaleOptions) -> str {
+    let out = ""
+    let (year, month, day) = civil(time)
+    if kind == 70 {
+        out.push_i64(year)
+    } else if kind == 60 {
+        out.push(MONTHS[(month - 1).to_u64()])
+    } else if kind == DAY || !o.time_visible {
+        out.push_i64(day)
+    } else {
+        let s = time - floor_div(time, 86400) * 86400
+        // Chrome writes midnight as 24 in its American 24-hour clock.
+        push_two(mut out, if s < 3600 { 24 } else { s / 3600 })
+        out.push(":")
+        push_two(mut out, s / 60 % 60)
+        if kind <= 10 && o.seconds_visible {
+            out.push(":")
+            push_two(mut out, s % 60)
+        }
+    }
+    out
+}
+
+// ---- price ----
+
+/// The log scale's bend near zero, so that zero and negative prices have a place too.
+@derive(Copy, Eq)
+priv struct LogCurve {
+    logical: f64 = 4.0
+    price: f64 = 0.0001
+}
+
+priv fn LogCurve.to(c: LogCurve, price: f64) -> f64 {
+    let m = price.abs()
+    if m < 1e-15 { return 0.0 }
+    let r = (m + c.price).log10() + c.logical
+    if price < 0.0 { 0.0 - r } else { r }
+}
+
+priv fn LogCurve.from(c: LogCurve, logical: f64) -> f64 {
+    let m = logical.abs()
+    if m < 1e-15 { return 0.0 }
+    let r = std.f64.pow(10.0, m - c.logical) - c.price
+    if logical < 0.0 { 0.0 - r } else { r }
+}
+
+priv fn LogCurve.for_range(lo: f64, hi: f64) -> LogCurve {
+    let d = (hi - lo).abs()
+    if d >= 1.0 || d < 1e-15 { return LogCurve { } }
+    let logical = 4.0 + d.log10().abs().ceil()
+    LogCurve { logical, price: 1.0 / std.f64.pow(10.0, logical) }
+}
+
+@derive(Copy)
+pub struct PriceScale {
+    pub height: f64
+    pub lo: f64 = -0.5
+    pub hi: f64 = 0.5
+    pub top: f64 = 0.0  // pixels kept free
+    pub bottom: f64 = 0.0
+    pub mode: chart.ScaleMode = .Normal
+    pub inverted: bool = false
+    pub first: f64 = 0.0  // percentages count from this price
+    curve: LogCurve = LogCurve { }
+}
+
+/// Prices to what the scale is even in.
+pub fn PriceScale.logical(p: PriceScale, price: f64) -> f64 {
+    match p.mode {
+        .Normal => price
+        .Logarithmic => p.curve.to(price)
+        .Percentage => {
+            let r = 100.0 * (price - p.first) / p.first
+            if p.first < 0.0 { 0.0 - r } else { r }
+        }
+        .IndexedTo100 => {
+            let r = 100.0 * (price - p.first) / p.first + 100.0
+            if p.first < 0.0 { 0.0 - r } else { r }
+        }
+    }
+}
+
+/// Fit the scale to what `logical` makes of the lowest and highest price.
+pub fn PriceScale.fit(mut p: PriceScale, lo: f64, hi: f64, min_move: f64) {
+    let a = lo
+    let b = hi
+    let least = if p.mode == .Percentage || p.mode == .IndexedTo100 { 1.0 } else { min_move }
+    let log = p.mode == .Logarithmic
+    if a == b {
+        if log {
+            a = p.curve.from(a)
+            b = p.curve.from(b)
+        }
+        a -= 5.0 * least
+        b += 5.0 * least
+        if log {
+            a = p.curve.to(a)
+            b = p.curve.to(b)
+        }
+    }
+    if log {
+        let raw_a = p.curve.from(a)
+        let raw_b = p.curve.from(b)
+        let curve = LogCurve.for_range(raw_a, raw_b)
+        if curve != p.curve {
+            p.curve = curve
+            a = curve.to(raw_a)
+            b = curve.to(raw_b)
+        }
+    }
+    p.lo = a
+    p.hi = b
+}
+
+/// How many pixels one step of 1 takes, for drawing many bars.
+@inline
+pub fn PriceScale.factor(p: PriceScale) -> f64 { (p.height - p.top - p.bottom - 1.0) / (p.hi - p.lo) }
+
+/// A bar's price to its height. The library rounds this differently from a tick's, and both must match.
+@inline
+pub fn PriceScale.y(p: PriceScale, price: f64, factor: f64) -> f64 {
+    let up = p.bottom + factor * (p.logical(price) - p.lo)
+    if p.inverted { up } else { p.height - 1.0 - up }
+}
+
+pub fn PriceScale.logical_y(p: PriceScale, logical: f64) -> f64 {
+    if p.height == 0.0 || p.hi == p.lo { return 0.0 }
+    let v = if p.mode == .Logarithmic && logical != 0.0 { p.curve.to(logical) } else { logical }
+    let up = p.bottom + (p.height - p.top - p.bottom - 1.0) * (v - p.lo) / (p.hi - p.lo)
+    if p.inverted { up } else { p.height - 1.0 - up }
+}
+
+/// A single price's height, as markers and level lines ask for it.
+pub fn PriceScale.price_y(p: PriceScale, price: f64) -> f64 {
+    p.logical_y(if p.mode == .Logarithmic { price } else { p.logical(price) })
+}
+
+/// What the scale would write at this height.
+pub fn PriceScale.logical_at(p: PriceScale, y: f64) -> f64 {
+    if p.height == 0.0 || p.hi == p.lo { return 0.0 }
+    let up = if p.inverted { y } else { p.height - 1.0 - y }
+    let v = p.lo + (p.hi - p.lo) * ((up - p.bottom) / (p.height - p.top - p.bottom - 1.0))
+    if p.mode == .Logarithmic { p.curve.from(v) } else { v }
+}
+
+/// A price from what the scale writes for it; the other way is `unlogical`.
+pub fn PriceScale.price_of(p: PriceScale, logical: f64) -> f64 {
+    if p.mode != .Percentage && p.mode != .IndexedTo100 { return logical }
+    let v = if p.mode == .IndexedTo100 { logical - 100.0 } else { logical }
+    let part = if p.first < 0.0 { 0.0 - v } else { v }
+    part / 100.0 * p.first + p.first
+}
+
+pub fn PriceScale.unlogical(p: PriceScale, price: f64) -> f64 {
+    if p.mode == .Percentage || p.mode == .IndexedTo100 { p.logical(price) } else { price }
+}
+
+const TINY: f64 = 1e-14
+
+@inline
+priv fn reaches(a: f64, b: f64) -> bool { b - a <= TINY }
+
+/// The step between ticks that divides the range by whole[0], whole[1], ... in turn while ticks stay `room` apart.
+priv fn span_with(base: f64, whole: [f64; 3], high: f64, low: f64, room: f64) -> f64 {
+    let least = if base == 0.0 { 0.0 } else { 1.0 / base }
+    let span = std.f64.pow(10.0, std.f64.max(0.0, (high - low).log10().ceil()))
+    let i: u64 = 0
+    let c = whole[0]
+    while reaches(span, least) && span > least + TINY && reaches(span, room * c) && reaches(span, 1.0) {
+        span /= c
+        i += 1
+        c = whole[i % 3]
+    }
+    if span <= least + TINY { span = least }
+    span = std.f64.max(1.0, span)
+    if (span - 1.0).abs() < TINY {
+        let parts = fractions(base)
+        if parts.len() > 0 {
+            i = 0
+            c = parts[0]
+            while reaches(span, room * c) && span > least + TINY {
+                span /= c
+                i += 1
+                c = parts[i % parts.len()]
+            }
+        }
+    }
+    span
+}
+
+/// What to divide 1 by to get down to 1 / base: by tenths, or by the base's own factors.
+priv fn fractions(base: f64) -> Vec<f64> {
+    let rest = base
+    while rest > 1.0 && rest % 10.0 == 0.0 { rest /= 10.0 }
+    if rest <= 1.0 || base > 1e18 { return [2.0, 2.5, 2.0] }
+    let out: Vec<f64> = []
+    rest = base
+    while rest != 1.0 && out.len() <= 100 {
+        if rest % 2.0 == 0.0 {
+            out.push(2.0)
+            rest /= 2.0
+        } else if rest % 5.0 == 0.0 {
+            out.push(2.0)
+            out.push(2.5)
+            rest /= 5.0
+        } else {
+            // Lightweight Charts throws here: such a step has no tidy ticks.
+            return []
+        }
+    }
+    out
+}
+
+/// The step between price ticks at least `apart` pixels from each other.
+pub fn tick_span(base: f64, high: f64, low: f64, height: f64, apart: f64) -> f64 {
+    let room = (high - low) * apart / height
+    let a = span_with(base, [2.0, 2.5, 2.0], high, low, room)
+    let b = span_with(base, [2.0, 2.0, 2.5], high, low, room)
+    let c = span_with(base, [2.5, 2.0, 2.0], high, low, room)
+    std.f64.min(a, std.f64.min(b, c))
+}
+
+@derive(Copy)
+pub struct PriceMark {
+    pub y: f64
+    pub logical: f64
+}
+
+pub fn PriceScale.marks(p: PriceScale, base: f64, font_size: f64, entire_text: bool, mut out: Vec<PriceMark>) {
+    out.clear()
+    let a = p.logical_at(p.height - 1.0)
+    let b = p.logical_at(0.0)
+    let margin = if entire_text { font_size / 2.0 } else { 0.0 }
+    let high = std.f64.max(a, b)
+    let low = std.f64.min(a, b)
+    if high == low || p.height <= 0.0 { return }
+    let apart = (font_size * 2.5).ceil()
+    let span = tick_span(base, high, low, p.height, apart)
+    let rest = high % span
+    if rest < 0.0 { rest += span }
+    let logical = high - rest
+    let last: Option<f64> = .None
+    while logical > low {
+        let y = p.logical_y(logical)
+        let free = if last is .Some(was) { (y - was).abs() >= apart } else { true }
+        if free && y >= margin && y <= p.height - 1.0 - margin {
+            out.push(PriceMark { y, logical })
+            last = .Some(y)
+            if p.mode == .Logarithmic { span = tick_span(base, logical, low, p.height, apart) }
+        }
+        logical -= span
+    }
+}
+
+/// A price with this many decimals, in steps of `min_move`.
+pub fn price_label(value: f64, precision: u32, min_move: f64) -> str {
+    let out = ""
+    if value < 0.0 { out.push("−") }
+    let price = value.abs()
+    let ten = std.f64.pow(10.0, precision.to_f64())
+    let step = min_move * ten
+    let base = ten / step
+    let whole = price.floor()
+    if base > 1.0 {
+        let part = round(price * base) - whole * base
+        if part >= base {
+            part -= base
+            whole += 1.0
+        }
+        push_whole(mut out, whole)
+        if precision > 0 {
+            out.push(".")
+            let digits = ""
+            push_whole(mut digits, round(part * step))
+            for _ in digits.len()..precision.to_u64() { out.push("0") }
+            out.push(digits)
+        }
+    } else {
+        push_whole(mut out, round(whole * base) / base)
+        if precision > 0 {
+            out.push(".")
+            for _ in 0..precision { out.push("0") }
+        }
+    }
+    out
+}
+
+priv fn push_whole(mut s: str, v: f64) { s.push_u64(v.to_u64()) }

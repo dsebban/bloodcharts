@@ -3,6 +3,6 @@ Package {
     name: "chart_cli"
     version: "0.1.0"
     entry: "chart_cli.main"
-    caps: [.Env, .Fs, .Stdio, .Clock]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     deps: [Dep { name: "chart", source: .Path { path: ".." } }, Dep { name: "image", source: .Blood }]
 }

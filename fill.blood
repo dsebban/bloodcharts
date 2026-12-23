@@ -17,7 +17,7 @@ pub struct Pen {
     over: u32 = 0
     pub cover: Vec<u8> = []
     pool: Vec<chart.edge.Edge> = []
-    order: Vec<u64> = []
+    order: Vec<Key> = []
 }
 
 pub fn Pen.new() -> Pen { Pen { } }
@@ -55,19 +55,50 @@ priv fn Pen.flush(mut p: Pen, mut c: chart.canvas.Canvas) {
         let x = p.from
         while x < p.to {
             let a = p.cover[x.to_u64()]
-            let end = x + 1
-            while end < p.to && p.cover[end.to_u64()] == a { end += 1 }
+            let end = x + same_from(p.cover, x.to_u64(), p.to.to_u64(), a).to_i64()
             let shown: u8 = if a > 247 { 255 } else if a < 8 { 0 } else { a }
             if shown != 0 { c.cover_run((p.left + x).to_i32(), y, (end - x).to_i32(), p.over, shown) }
             x = end
         }
-        for i in p.from.to_u64()..p.to.to_u64() { p.cover[i] = 0 }
+        clear(mut p.cover, p.from.to_u64(), p.to.to_u64())
     }
     p.from = MAX_X
     p.to = 0
 }
 
 const MAX_X: i64 = 1 << 40
+
+/// How many of the bytes from `at` on, up to `end`, are `a`. The first one is.
+@inline
+priv fn same_from(cover: [u8], at: u64, end: u64, a: u8) -> u64 {
+    let i = at + 1
+    while i < end && i & 7 != 0 {
+        if cover[i] != a { return i - at }
+        i += 1
+    }
+    let wanted = std.simd.u8x32.splat(a)
+    while i + 32 <= end {
+        let same = (std.simd.u8x32.load(cover, i) == wanted).bitmask()
+        if same != 0xffff_ffff { return i - at + (~same).trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < end && cover[i] == a { i += 1 }
+    i - at
+}
+
+@inline
+priv fn clear(mut cover: [u8], from: u64, to: u64) {
+    let none = std.simd.u8x32.splat(0)
+    let i = from
+    while i + 32 <= to {
+        none.store(mut cover, i)
+        i += 32
+    }
+    while i < to {
+        cover[i] = 0
+        i += 1
+    }
+}
 
 @inline
 priv fn Pen.leave(mut p: Pen, mut c: chart.canvas.Canvas, y: i64, next: i64) {
@@ -735,10 +766,11 @@ priv fn Pen.build(mut p: Pen, path: chart.path.Path, clip: Clip) {
 /// Put the edges in the order the page meets them, and link them.
 priv fn Pen.sort(mut p: Pen) {
     p.order.clear()
-    for i in 2..p.pool.len() { p.order.push(i) }
-    sort_edges(mut p.order, p.pool)
+    for i in 2..p.pool.len() { p.order.push(Key { y: p.pool[i].upper_y, x: p.pool[i].x, dx: p.pool[i].dx, at: i }) }
+    sort_edges(mut p.order)
     let was = chart.edge.HEAD
-    for i in p.order {
+    for k in p.order {
+        let i = k.at
         p.pool[was].next = i
         p.pool[i].prev = was
         was = i
@@ -747,70 +779,78 @@ priv fn Pen.sort(mut p: Pen) {
     p.pool[chart.edge.TAIL].prev = was
 }
 
+/// What decides an edge's place, small enough to move about while sorting.
+@derive(Copy)
+priv struct Key {
+    y: i64
+    x: i64
+    dx: i64
+    at: u64  // the edge's place in the pool
+}
+
 /// Skia's order for edges: by height, then sideways, then slope.
 @inline
-priv fn earlier(e: chart.edge.Edge, f: chart.edge.Edge) -> bool {
-    if e.upper_y != f.upper_y { e.upper_y < f.upper_y } else if e.x != f.x { e.x < f.x } else { e.dx < f.dx }
+priv fn earlier(e: Key, f: Key) -> bool {
+    if e.y != f.y { e.y < f.y } else if e.x != f.x { e.x < f.x } else { e.dx < f.dx }
 }
 
 /// Skia's introsort, step for step. Edges that compare equal must end in the order Skia leaves them in, because that
 /// decides which pairs bound a filled span, so a stable sort won't do.
-priv fn sort_edges(mut order: Vec<u64>, pool: [chart.edge.Edge]) {
+priv fn sort_edges(mut order: [Key]) {
     let n = order.len()
     if n < 2 { return }
     let depth: u64 = 0
     while 1 << depth < n - 1 { depth += 1 }
-    introsort(mut order, pool, 0, n, depth * 2)
+    introsort(mut order, 0, n, depth * 2)
 }
 
-priv fn introsort(mut order: Vec<u64>, pool: [chart.edge.Edge], from: u64, end: u64, depth: u64) {
+priv fn introsort(mut order: [Key], from: u64, end: u64, depth: u64) {
     let left = from
     let depth_left = depth
     while end - left > 32 {
         if depth_left == 0 {
-            heapsort(mut order, pool, left, end - left)
+            heapsort(mut order, left, end - left)
             return
         }
         depth_left -= 1
         let middle = left + (end - left - 1 >> 1)
         let last = end - 1
-        let pivot = pool[order[middle]]
+        let pivot = order[middle]
         order.swap(middle, last)
         let place = left
         for i in left..last {
-            if earlier(pool[order[i]], pivot) {
+            if earlier(order[i], pivot) {
                 order.swap(i, place)
                 place += 1
             }
         }
         order.swap(place, last)
-        introsort(mut order, pool, left, place, depth_left)
+        introsort(mut order, left, place, depth_left)
         left = place + 1
     }
     let i = left + 1
     while i < end {
-        let moving = order[i]
-        let e = pool[moving]
+        let e = order[i]
         let hole = i
-        while hole > left && earlier(e, pool[order[hole - 1]]) {
+        while hole > left && earlier(e, order[hole - 1]) {
             order[hole] = order[hole - 1]
             hole -= 1
         }
-        order[hole] = moving
+        order[hole] = e
         i += 1
     }
 }
 
 @cold
-priv fn heapsort(mut order: Vec<u64>, pool: [chart.edge.Edge], base: u64, n: u64) {
+priv fn heapsort(mut order: [Key], base: u64, n: u64) {
     let i = n >> 1
     while i > 0 {
         let x = order[base + i - 1]
         let root = i
         let child = root << 1
         while child <= n {
-            if child < n && earlier(pool[order[base + child - 1]], pool[order[base + child]]) { child += 1 }
-            if !earlier(pool[x], pool[order[base + child - 1]]) { break }
+            if child < n && earlier(order[base + child - 1], order[base + child]) { child += 1 }
+            if !earlier(x, order[base + child - 1]) { break }
             order[base + root - 1] = order[base + child - 1]
             root = child
             child = root << 1
@@ -825,13 +865,13 @@ priv fn heapsort(mut order: Vec<u64>, pool: [chart.edge.Edge], base: u64, n: u64
         let root: u64 = 1
         let j: u64 = 2
         while j <= size {
-            if j < size && earlier(pool[order[base + j - 1]], pool[order[base + j]]) { j += 1 }
+            if j < size && earlier(order[base + j - 1], order[base + j]) { j += 1 }
             order[base + root - 1] = order[base + j - 1]
             root = j
             j = root << 1
         }
         j = root >> 1
-        while j >= 1 && earlier(pool[order[base + j - 1]], pool[x]) {
+        while j >= 1 && earlier(order[base + j - 1], x) {
             order[base + root - 1] = order[base + j - 1]
             root = j
             j = root >> 1

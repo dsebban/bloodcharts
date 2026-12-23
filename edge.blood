@@ -40,7 +40,7 @@ pub struct Edge {
 pub fn mul(a: i64, b: i64) -> i64 { a * b >> 16 }
 
 @inline
-pub fn clip32(v: i64) -> i64 { std.num.clamp(v, MIN, MAX) }
+pub fn clip32(v: i64) -> i64 { if v < MIN { MIN } else if v > MAX { MAX } else { v } }
 
 @inline
 pub fn floor(v: i64) -> i64 { v >> 16 }

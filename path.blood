@@ -387,20 +387,35 @@ priv fn span(a: Pt, b: Pt) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-/// The outline as left, top, right and bottom, when it is one rectangle with level and upright sides.
+/// The outline as left, top, right and bottom, when it is one rectangle with level and upright sides. As in Skia, a side may
+/// have points along it, as the outline of a flat line does.
 pub fn Path.rect(p: Path) -> Option<(f32, f32, f32, f32)> {
-    let n = p.pts.len()
-    if n == 5 && p.pts[4] == p.pts[0] { n = 4 }
-    if n != 4 || p.verbs.len() != p.pts.len() { return .None }
+    if p.pts.len() < 4 || p.verbs.len() != p.pts.len() { return .None }
     for i in 1..p.verbs.len() { if p.verbs[i] != .Line { return .None } }
-    let a = p.pts[0]
-    let b = p.pts[1]
-    let c = p.pts[2]
-    let d = p.pts[3]
-    let across = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x
-    let along = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y
-    if !across && !along { return .None }
-    .Some((a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y)))
+    let ways: [u32; 4] = [0; 4]
+    let corners: u64 = 0
+    let from = p.pts[0]
+    let one = from
+    let other = from
+    for to in p.pts[1..] {
+        if to == from { continue }
+        let x = to.x - from.x
+        let y = to.y - from.y
+        if x != 0.0 && y != 0.0 { return .None }
+        // Opposite ways differ by 2.
+        let way: u32 = (if x != 0.0 { 1 } else { 0 }) + (if x > 0.0 || y > 0.0 { 2 } else { 0 })
+        if corners == 0 || ways[corners - 1] != way {
+            if corners == 4 || corners >= 2 && (ways[corners - 2] ^ way) != 2 { return .None }
+            if corners == 1 { one = from }
+            ways[corners] = way
+            corners += 1
+        }
+        if corners == 3 { other = to }
+        from = to
+    }
+    let end = p.pts[p.pts.len() - 1]
+    if corners < 3 || end.x != p.pts[0].x && end.y != p.pts[0].y { return .None }
+    .Some((one.x.min(other.x), one.y.min(other.y), one.x.max(other.x), one.y.max(other.y)))
 }
 
 /// A circle as four quarter arcs, from its right side round through the bottom.

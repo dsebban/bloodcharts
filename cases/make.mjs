@@ -94,6 +94,13 @@ const all = {
   'line-3': () => plain(18, 150, 'line', {}),
   'line-4': () => plain(18, 60, 'line', {lineWidth: 4, color: 'rgba(200, 30, 90, 0.6)'}),
   'line-tight': () => plain(19, 2500, 'line', {lineWidth: 2}),
+  // A flat line's outline is a rectangle with extra points, small enough here to be drawn as one; the grid keeps one dashed line.
+  flat: () => {
+    const c = plain(31, 3, 'line', {lineWidth: 4}, {view: {}, chart: {grid: {horzLines: {style: 3, color: '#4f7fd9'}}}})
+    c.height = 150
+    for (const d of c.series[0].data) d.value = 100
+    return c
+  },
   steps: () => plain(20, 70, 'line', {lineType: 1, lineWidth: 2}),
   'steps-1': () => plain(20, 70, 'line', {lineType: 1, lineWidth: 1}),
   dashes: () => {

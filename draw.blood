@@ -23,7 +23,6 @@ pub enum Unfit {
     FontSize
     Unordered { series: u64 }      // its times must rise from bar to bar
     NotANumber { series: u64 }
-    DashedSeries { series: u64 }   // dashes are only drawn on the grid and on level lines
 }
 
 const TICK: f64 = 5.0
@@ -57,7 +56,6 @@ priv fn check(c: chart.Chart) fails { Unfit } {
             if k > 0 && b.time <= s.bars[k - 1].time { fail .Unordered { series: i } }
             if !(b.open + b.high + b.low + b.close).is_finite() { fail .NotANumber { series: i } }
         }
-        if s.style is .Line { dash, .. } && dash != chart.LineStyle.Solid { fail .DashedSeries { series: i } }
     }
 }
 
@@ -325,38 +323,52 @@ priv fn Layout.time_marks(l: Layout, o: chart.Options) -> Vec<chart.scale.TimeMa
 
 // ---- grid and scales ----
 
-/// How long a dash is and where the next one starts, in line widths. A solid line has neither.
-priv fn dashes(s: chart.LineStyle) -> (i64, i64) {
+/// How long a dash and the gap after it are, in line widths. A solid line has neither.
+priv fn pattern(s: chart.LineStyle) -> (i64, i64) {
     match s {
         .Solid => (0, 0)
-        .Dotted => (1, 2)
-        .Dashed => (2, 4)
-        .LargeDashed => (6, 12)
-        .SparseDotted => (1, 5)
+        .Dotted => (1, 1)
+        .Dashed => (2, 2)
+        .LargeDashed => (6, 6)
+        .SparseDotted => (1, 4)
     }
 }
 
-/// A line along the pixels from `from` to `to`, its middle at `at`. The grid shifts its lines half a pixel along as well.
-priv fn straight(mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, width: i64, upright: bool, shift: f64, dash: chart.LineStyle, over: u32) {
+/// A line along the pixels from `from` to `to`, its middle at `at`. The grid shifts its lines half a pixel along as well,
+/// and draws them all as one path, which Skia dashes less evenly than a line that is `alone`.
+priv fn straight(mut c: chart.canvas.Canvas, at: i64, from: i64, to: i64, width: i64, upright: bool, grid: bool, alone: bool, dash: chart.LineStyle, over: u32) {
     let side = at - width / 2
-    let (on, step) = dashes(dash)
-    if on == 0 && width == 1 {
-        let x = at.to_f64() + 0.5
-        let ends = if upright { [chart.path.at(x, from.to_f64() + shift), chart.path.at(x, to.to_f64() + shift)] } else {
-            [chart.path.at(from.to_f64() + shift, x), chart.path.at(to.to_f64() + shift, x)]
+    let shift = if grid { 0.5 } else { 0.0 }
+    let (on, off) = pattern(dash)
+    if width == 1 && (on == 0 || on != off || !alone) {
+        let x = at.to_f64() + 0.5 - shift
+        let ends: Vec<chart.path.Pt> = if upright { [chart.path.at(x, from.to_f64()), chart.path.at(x, to.to_f64())] } else {
+            [chart.path.at(from.to_f64(), x), chart.path.at(to.to_f64(), x)]
         }
-        chart.hair.draw(mut c, ends, over)
-        return
-    }
-    if on == 0 {
-        if upright { c.rect(side, from, width, to - from, over) } else { c.rect(from, side, to - from, width, over) }
+        let pieces: Vec<Vec<chart.path.Pt>> = []
+        if on == 0 { pieces.push(ends) } else { pieces = chart.path.dashes(ends, on.to_f32(), off.to_f32()) }
+        for piece in mut pieces {
+            for p in mut piece { p = chart.path.Pt { x: p.x + shift.to_f32(), y: p.y + shift.to_f32() } }
+            chart.hair.draw(mut c, piece, over)
+        }
         return
     }
     let x = from
+    let long = if on == 0 { to - from } else { on * width }
     while x < to {
-        let n = std.num.min(on * width, to - x)
-        if upright { c.rect(side, x, width, n, over) } else { c.rect(x, side, n, width, over) }
-        x += step * width
+        let n = std.num.min(long, to - x)
+        if grid {
+            let l = x.to_f64() + shift
+            let r = l + n.to_f64()
+            let s = side.to_f64()
+            let e = s + width.to_f64()
+            if upright { c.soft_rect(s, l, e, r, over) } else { c.soft_rect(l, s, r, e, over) }
+        } else if upright {
+            c.rect(side, x, width, n, over)
+        } else {
+            c.rect(x, side, n, width, over)
+        }
+        x += long + off * width
     }
 }
 
@@ -365,11 +377,11 @@ priv fn draw_grid(mut c: chart.canvas.Canvas, l: Layout, marks: [chart.scale.Tim
     let h = c.area.h.to_i64()
     if o.vert_lines.visible {
         let over = o.vert_lines.color.premultiplied()
-        for m in marks { straight(mut c, whole(l.time.x(m.index)), -1, h + 1, 1, true, 0.5, o.vert_lines.style, over) }
+        for m in marks { straight(mut c, whole(l.time.x(m.index)), -1, h + 1, 1, true, true, marks.len() == 1, o.vert_lines.style, over) }
     }
     if o.horz_lines.visible {
         let over = o.horz_lines.color.premultiplied()
-        for m in l.marks { straight(mut c, whole(m.y), -1, w + 1, 1, false, 0.5, o.horz_lines.style, over) }
+        for m in l.marks { straight(mut c, whole(m.y), -1, w + 1, 1, false, true, l.marks.len() == 1, o.horz_lines.style, over) }
     }
 }
 
@@ -453,9 +465,9 @@ priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: 
             let (from, to) = seen(at, view, true)
             draw_columns(mut c, l.time, scale, s.bars[from..to], at[from..to], color, whole(scale.price_y(base)))
         }
-        .Line { color, width, shape, .. } => {
+        .Line { color, width, shape, dash } => {
             let (from, to) = seen(at, view, true)
-            p.draw_line(mut c, l.time, scale, s.bars[from..to], at[from..to], color, width, shape)
+            p.draw_line(mut c, l.time, scale, s.bars[from..to], at[from..to], color, width, shape, dash)
         }
     }
     for line in s.price_lines {
@@ -466,7 +478,7 @@ priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: 
 
 priv fn level(mut c: chart.canvas.Canvas, y: i64, w: i64, width: i64, dash: chart.LineStyle, over: u32) {
     if y < 0 || y > c.area.h.to_i64() { return }
-    straight(mut c, y, 0, w, width, false, 0.0, dash, over)
+    straight(mut c, y, 0, w, width, false, false, true, dash, over)
 }
 
 priv fn draw_bars(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: chart.scale.PriceScale, bars: [chart.Bar], at: [i64],
@@ -623,7 +635,7 @@ priv fn draw_columns(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: ch
 }
 
 priv fn Painter.draw_line(mut p: Painter, mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, scale: chart.scale.PriceScale, bars: [chart.Bar],
-    at: [i64], color: chart.canvas.Color, width: u32, shape: chart.LineType) {
+    at: [i64], color: chart.canvas.Color, width: u32, shape: chart.LineType, dash: chart.LineStyle) {
     if bars.len() == 0 { return }
     let factor = scale.factor()
     let pts: Vec<chart.path.Pt> = Vec.with_capacity(bars.len() * 2)
@@ -632,7 +644,7 @@ priv fn Painter.draw_line(mut p: Painter, mut c: chart.canvas.Canvas, t: chart.s
         let y = scale.y(bars[0].close, factor)
         pts.push(chart.path.at(x - t.spacing / 2.0, y))
         pts.push(chart.path.at(x + t.spacing / 2.0, y))
-        p.ink(mut c, pts, width, (bars[0].color ?? color).premultiplied())
+        p.ink(mut c, pts, width, dash, (bars[0].color ?? color).premultiplied())
         return
     }
     let now = bars[0].color ?? color
@@ -644,7 +656,7 @@ priv fn Painter.draw_line(mut p: Painter, mut c: chart.canvas.Canvas, t: chart.s
         let next = bars[i].color ?? color
         pts.push(chart.path.at(x, if shape == .WithSteps { before } else { y }))
         if next != now {
-            p.ink(mut c, pts, width, now.premultiplied())
+            p.ink(mut c, pts, width, dash, now.premultiplied())
             now = next
             let last = pts[pts.len() - 1]
             pts.clear()
@@ -653,17 +665,26 @@ priv fn Painter.draw_line(mut p: Painter, mut c: chart.canvas.Canvas, t: chart.s
         if shape == .WithSteps { pts.push(chart.path.at(x, y)) }
         before = y
     }
-    if pts.len() > 1 { p.ink(mut c, pts, width, now.premultiplied()) }
+    if pts.len() > 1 { p.ink(mut c, pts, width, dash, now.premultiplied()) }
 }
 
 /// Draw one run of a line.
-priv fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, over: u32) {
-    if width == 1 {
+priv fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, dash: chart.LineStyle, over: u32) {
+    let (on, off) = pattern(dash)
+    let wide = width.to_f32()
+    if on == 0 && width == 1 {
         chart.hair.draw(mut c, pts, over)
         return
     }
     p.path.clear()
-    chart.path.stroke(mut p.path, pts, width.to_f32())
+    if on == 0 {
+        chart.path.stroke(mut p.path, pts, wide)
+    } else {
+        for piece in chart.path.dashes(pts, on.to_f32() * wide, off.to_f32() * wide) {
+            if width == 1 { chart.hair.draw(mut c, piece, over) } else { chart.path.stroke(mut p.path, piece, wide) }
+        }
+        if width == 1 { return }
+    }
     p.pen.fill(mut c, p.path, over)
 }
 

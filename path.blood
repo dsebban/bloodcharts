@@ -307,6 +307,67 @@ pub fn Path.convex(p: Path) -> bool {
     b.step_by(step) && !(b.right == 0 && b.back >= 3)
 }
 
+/// Cut a line into dashes the way Skia measures them, each a line of its own. `on` and `off` are in pixels.
+pub fn dashes(line: [Pt], on: f32, off: f32) -> Vec<Vec<Pt>> {
+    let out: Vec<Vec<Pt>> = []
+    // How far along the line each stretch ends.
+    let ends: Vec<f32> = []
+    let kept: Vec<Pt> = [line[0]]
+    let long: f32 = 0.0
+    for p in line[1..] {
+        let last = kept[kept.len() - 1]
+        let further = long + span(last, p)
+        if further > long {
+            ends.push(further)
+            kept.push(p)
+            long = further
+        }
+    }
+    if ends.len() == 0 { return out }
+    let at: f64 = 0.0
+    let drawn = true
+    let first: u64 = 0
+    while at < long.to_f64() {
+        let step = (if drawn { on } else { off }).to_f64()
+        if drawn {
+            let from = at.to_f32()
+            let to = no_further((at + step).to_f32(), long)
+            while first + 1 < ends.len() && ends[first] < from { first += 1 }
+            let k = first
+            let dash: Vec<Pt> = [along(kept, ends, k, from)]
+            while k + 1 < ends.len() && ends[k] < to {
+                k += 1
+                dash.push(kept[k])
+            }
+            dash.push(along(kept, ends, k, to))
+            out.push(dash)
+        }
+        at += step
+        drawn = !drawn
+    }
+    out
+}
+
+@inline
+priv fn no_further(v: f32, end: f32) -> f32 { if v > end { end } else { v } }
+
+/// The point this far along the line, on stretch `k`.
+priv fn along(pts: [Pt], ends: [f32], k: u64, far: f32) -> Pt {
+    let before: f32 = if k > 0 { ends[k - 1] } else { 0.0 }
+    let t = (far - before) / (ends[k] - before)
+    let a = pts[k]
+    let b = pts[k + 1]
+    if t == 1.0 { return b }
+    Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+/// The distance between two points.
+priv fn span(a: Pt, b: Pt) -> f32 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    (x * x + y * y).sqrt()
+}
+
 /// The outline as left, top, right and bottom, when it is one rectangle with level and upright sides.
 pub fn Path.rect(p: Path) -> Option<(f32, f32, f32, f32)> {
     let n = p.pts.len()

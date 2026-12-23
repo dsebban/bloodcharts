@@ -55,7 +55,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         chart.draw.Unfit.FontSize => complain("the font size must be 8 to 24")
         chart.draw.Unfit.Unordered { series } => complain("series $series: times must rise from bar to bar")
         chart.draw.Unfit.NotANumber { series } => complain("series $series: a price is not a number")
-        chart.draw.Unfit.DashedSeries { series } => complain("series $series: dashed series lines aren't supported")
         image.Error.Unsupported => complain("the pictures have different sizes")
         image.Error.Malformed => complain("a picture is broken")
         image.Error.PixelLimit { w, h } => complain("a picture of $w by $h is too big")

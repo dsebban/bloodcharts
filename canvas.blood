@@ -215,37 +215,38 @@ pub fn Canvas.soft_rect(mut c: Canvas, left: f64, top: f64, right: f64, bottom: 
     if l >= r || t >= b { return }
     let row = t >> 8
     if row == b - 1 >> 8 {
-        c.soft_row(l, r, row, 1, b - t - 1, over)
+        c.soft_row(l, r, row, 1, b - t - 1, false, over)
         return
     }
     if t & 255 != 0 {
-        c.soft_row(l, r, row, 1, 256 - (t & 255), over)
+        c.soft_row(l, r, row, 1, 256 - (t & 255), false, over)
         row += 1
     }
     let end = b >> 8
-    if end > row { c.soft_row(l, r, row, end - row, 255, over) }
-    if b & 255 != 0 { c.soft_row(l, r, end, 1, b & 255, over) }
+    if end > row { c.soft_row(l, r, row, end - row, 255, true, over) }
+    if b & 255 != 0 { c.soft_row(l, r, end, 1, b & 255, false, over) }
 }
 
 @inline
 priv fn fixed(v: f64) -> i64 { (v.to_f32() * 65536.0).to_i64() + 128 >> 8 }
 
 @inline
-priv fn part(a: i64, share: i64) -> i64 { if a == 255 { share } else { a * share >> 8 } }
+priv fn part(a: i64, share: i64, inner: bool) -> i64 { if inner { share } else { a * share >> 8 } }
 
-/// Rows of a soft rectangle that share one coverage. Whole rows keep a side's full share; cut ones lose the rounding.
-priv fn Canvas.soft_row(mut c: Canvas, l: i64, r: i64, y: i64, rows: i64, a: i64, over: u32) {
+/// Rows of a soft rectangle that share one coverage. The whole rows inside a taller one keep a side's full share. The first,
+/// the last and an only row lose a little to rounding, even when they are whole.
+priv fn Canvas.soft_row(mut c: Canvas, l: i64, r: i64, y: i64, rows: i64, a: i64, inner: bool, over: u32) {
     let left = l >> 8
     if left == r - 1 >> 8 {
-        c.cover_block(left, y, 1, rows, if a == 255 { r - l - 1 } else { a * (r - l) >> 8 }, over)
+        c.cover_block(left, y, 1, rows, if inner { r - l - 1 } else { a * (r - l) >> 8 }, over)
         return
     }
     if l & 255 != 0 {
-        c.cover_block(left, y, 1, rows, part(a, 256 - (l & 255)), over)
+        c.cover_block(left, y, 1, rows, part(a, 256 - (l & 255), inner), over)
         left += 1
     }
     c.cover_block(left, y, (r >> 8) - left, rows, a, over)
-    if r & 255 != 0 { c.cover_block(r >> 8, y, 1, rows, part(a, r & 255), over) }
+    if r & 255 != 0 { c.cover_block(r >> 8, y, 1, rows, part(a, r & 255, inner), over) }
 }
 
 priv fn Canvas.cover_block(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, a: i64, over: u32) {

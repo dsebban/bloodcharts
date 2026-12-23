@@ -747,11 +747,97 @@ priv fn Pen.sort(mut p: Pen) {
     p.pool[chart.edge.TAIL].prev = was
 }
 
+/// Skia's order for edges: by height, then sideways, then slope.
+@inline
+priv fn earlier(e: chart.edge.Edge, f: chart.edge.Edge) -> bool {
+    if e.upper_y != f.upper_y { e.upper_y < f.upper_y } else if e.x != f.x { e.x < f.x } else { e.dx < f.dx }
+}
+
+/// Skia's introsort, step for step. Edges that compare equal must end in the order Skia leaves them in, because that
+/// decides which pairs bound a filled span, so a stable sort won't do.
 priv fn sort_edges(mut order: Vec<u64>, pool: [chart.edge.Edge]) {
-    order.sort_by { a, b =>
-        let e = pool[a]
-        let f = pool[b]
-        if e.upper_y != f.upper_y { e.upper_y.cmp(f.upper_y) } else if e.x != f.x { e.x.cmp(f.x) } else { e.dx.cmp(f.dx) }
+    let n = order.len()
+    if n < 2 { return }
+    let depth: u64 = 0
+    while 1 << depth < n - 1 { depth += 1 }
+    introsort(mut order, pool, 0, n, depth * 2)
+}
+
+priv fn introsort(mut order: Vec<u64>, pool: [chart.edge.Edge], from: u64, end: u64, depth: u64) {
+    let left = from
+    let depth_left = depth
+    while end - left > 32 {
+        if depth_left == 0 {
+            heapsort(mut order, pool, left, end - left)
+            return
+        }
+        depth_left -= 1
+        let middle = left + (end - left - 1 >> 1)
+        let last = end - 1
+        let pivot = pool[order[middle]]
+        order.swap(middle, last)
+        let place = left
+        for i in left..last {
+            if earlier(pool[order[i]], pivot) {
+                order.swap(i, place)
+                place += 1
+            }
+        }
+        order.swap(place, last)
+        introsort(mut order, pool, left, place, depth_left)
+        left = place + 1
+    }
+    let i = left + 1
+    while i < end {
+        let moving = order[i]
+        let e = pool[moving]
+        let hole = i
+        while hole > left && earlier(e, pool[order[hole - 1]]) {
+            order[hole] = order[hole - 1]
+            hole -= 1
+        }
+        order[hole] = moving
+        i += 1
+    }
+}
+
+@cold
+priv fn heapsort(mut order: Vec<u64>, pool: [chart.edge.Edge], base: u64, n: u64) {
+    let i = n >> 1
+    while i > 0 {
+        let x = order[base + i - 1]
+        let root = i
+        let child = root << 1
+        while child <= n {
+            if child < n && earlier(pool[order[base + child - 1]], pool[order[base + child]]) { child += 1 }
+            if !earlier(pool[x], pool[order[base + child - 1]]) { break }
+            order[base + root - 1] = order[base + child - 1]
+            root = child
+            child = root << 1
+        }
+        order[base + root - 1] = x
+        i -= 1
+    }
+    let size = n - 1
+    while size > 0 {
+        order.swap(base, base + size)
+        let x = order[base]
+        let root: u64 = 1
+        let j: u64 = 2
+        while j <= size {
+            if j < size && earlier(pool[order[base + j - 1]], pool[order[base + j]]) { j += 1 }
+            order[base + root - 1] = order[base + j - 1]
+            root = j
+            j = root << 1
+        }
+        j = root >> 1
+        while j >= 1 && earlier(pool[order[base + j - 1]], pool[x]) {
+            order[base + root - 1] = order[base + j - 1]
+            root = j
+            j = root >> 1
+        }
+        order[base + root - 1] = x
+        size -= 1
     }
 }
 

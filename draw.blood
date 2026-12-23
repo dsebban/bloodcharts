@@ -224,8 +224,8 @@ priv fn marker_room(room: f64, markers: [chart.Marker], side: chart.Position) ->
     if inside { (room / 2.0).ceil() } else { 0.0 }
 }
 
-/// How wide the price scale wants to be for the labels it has now.
-priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer) -> u32 {
+/// How wide the price scale wants to be for the labels it has now. It makes room for crosshair labels only once it has a size.
+priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer, sized: bool) -> u32 {
     let o = scale_of(c)
     let size = c.options.font_size
     let widest: f64 = 0.0
@@ -234,7 +234,7 @@ priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer) -
         texts.push(l.labels[0].clone())
         texts.push(l.labels[l.labels.len() - 1].clone())
     }
-    if l.time.count > 0 && c.options.crosshair_labels && c.series.len() > 0 {
+    if sized && l.time.count > 0 && c.options.crosshair_labels && c.series.len() > 0 {
         let format = (c.series[0].precision, c.series[0].min_move)
         let a = l.price.logical_at(1.0)
         let b = l.price.logical_at(l.price.height - 2.0)
@@ -282,7 +282,7 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
     l.time.resize(w.to_f64(), t)
     l.settle(c)
     for round in 0..MAX_ROUNDS {
-        let axis: u32 = if o.price_scale.visible && c.series.len() > 0 { l.axis_width(c, mut p.regular) } else { 0 }
+        let axis: u32 = if o.price_scale.visible && c.series.len() > 0 { l.axis_width(c, mut p.regular, round > 0) } else { 0 }
         if round > 0 && axis <= l.axis { break }
         l.axis = axis
         l.time.resize(std.f64.max(w.to_f64() - axis.to_f64(), 0.0), t)

@@ -44,13 +44,10 @@ priv fn Recent.count(mut r: Recent, general: bool) {
     }
 }
 
-/// How often a page paints a new chart before it comes to rest.
-priv const FRAMES: u32 = 3
-
-/// The count when the last frame starts.
-priv fn Recent.again(r: Recent) -> Recent {
+/// The count when the last of `frames` frames starts.
+priv fn Recent.again(r: Recent, frames: u32) -> Recent {
     let out = Recent { }
-    for _ in 1..FRAMES {
+    for _ in 1..frames {
         for general in r.frame { out.count(general) }
     }
     out
@@ -88,6 +85,7 @@ pub struct Layout {
     pub labels: Vec<str>  // one for each mark
     times: Vec<i64>
     first: u32            // the first time's weight
+    frames: u32           // how often a page paints the pane at its last size; a new size clears Chrome's count of outlines
     at: Vec<Vec<i64>>     // each bar's place among all times, by series
 }
 
@@ -110,8 +108,17 @@ priv fn check(c: chart.Chart) fails { Unfit } {
     }
 }
 
-/// Every time any series has, in order, where each series' bars are among them, and the first time's weight.
-priv fn merge(c: chart.Chart) -> (Vec<i64>, Vec<Vec<i64>>, u32) {
+/// What one series' bars did to the list of times.
+@derive(Copy)
+priv struct Load {
+    count: u64       // times so far
+    earlier: bool    // an earlier first time came in
+}
+
+/// Every time any series has, in order, where each series' bars are among them, the first time's weight, and how the list
+/// grew from series to series.
+priv fn merge(c: chart.Chart) -> (Vec<i64>, Vec<Vec<i64>>, u32, Vec<Load>) {
+    let loads: Vec<Load> = []
     let times: Vec<i64> = []
     let first: u32 = 0
     for s in c.series {
@@ -125,6 +132,7 @@ priv fn merge(c: chart.Chart) -> (Vec<i64>, Vec<Vec<i64>>, u32) {
             times.dedup()
         }
         if earlier { first = chart.scale.first_weight(times) }
+        loads.push(Load { count: times.len(), earlier })
     }
     let at: Vec<Vec<i64>> = []
     for s in c.series {
@@ -136,7 +144,7 @@ priv fn merge(c: chart.Chart) -> (Vec<i64>, Vec<Vec<i64>>, u32) {
         }
         at.push(row)
     }
-    (times, at, first)
+    (times, at, first, loads)
 }
 
 /// Series whose scale is hidden go by the library's other scale, which nobody has set up.
@@ -316,21 +324,23 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
     let w = c.width - c.width % 2
     let h = c.height - c.height % 2
     let height = std.f64.max(h.to_f64() - foot.to_f64(), 2.0)
-    let (times, at, first) = merge(c)
-    let count = times.len()
+    let (times, at, first, loads) = merge(c)
     let l = Layout {
         width: w, height: h
-        time: chart.scale.TimeScale { width: 0.0, spacing: t.bar_spacing, offset: t.right_offset, count, base: count.to_i64() - 1 }
+        time: chart.scale.TimeScale { width: 0.0, spacing: t.bar_spacing, offset: t.right_offset, count: 0, base: -1 }
         price: chart.scale.PriceScale { height, mode: scale_of(c).mode, inverted: scale_of(c).inverted }
-        axis: 0, foot, marks: [], labels: [], times, at, first
+        axis: 0, foot, marks: [], labels: [], times, at, first, frames: 3
     }
-    // The library loads the bars before the price scale has any width. It makes room for the scale once, sets the view, and
-    // from then on only widens the scale when new labels need it, without setting the view again.
+    // The library loads the bars before the price scale has any width. It makes room for the scale once and sets the view.
+    // Its next frame measures the labels again and takes that width, wider or narrower, without setting the view again. After
+    // that, only wider labels change the scale.
     l.time.resize(w.to_f64(), t)
+    for load in loads { l.time.load(load.count, load.earlier) }
     l.settle(c)
     for round in 0..MAX_ROUNDS {
         let axis: u32 = if o.price_scale.visible && c.series.len() > 0 { l.axis_width(c, mut p.regular, round > 0) } else { 0 }
-        if round > 0 && axis <= l.axis { break }
+        if round > 1 && axis <= l.axis { break }
+        if round > 0 && axis != l.axis { l.frames = 2 }
         l.axis = axis
         l.time.resize(std.f64.max(w.to_f64() - axis.to_f64(), 0.0), t)
         if round == 0 { l.place_view(c) }
@@ -354,7 +364,7 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
     p.draw_pane(mut out, c, l, marks)
     if p.recent.asked {
         // A live chart has drawn this frame before, and what it drew last then decides how this one starts.
-        p.recent = p.recent.again()
+        p.recent = p.recent.again(l.frames)
         out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), WHITE)
         out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), o.background.premultiplied())
         p.draw_pane(mut out, c, l, marks)
@@ -627,8 +637,10 @@ priv fn draw_candles(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: ch
                 let w = right - left + 1
                 let h = bottom - top + 1
                 if t.spacing > 2.0 {
-                    c.rect(left + 1, top, w - 2, 1, over)
-                    c.rect(left + 1, bottom, w - 2, 1, over)
+                    // A candle squeezed to one pixel has a negative width here, which canvas draws leftwards.
+                    let x = std.num.min(left + 1, left + w - 1)
+                    c.rect(x, top, (w - 2).abs(), 1, over)
+                    c.rect(x, bottom, (w - 2).abs(), 1, over)
                     c.rect(left, top, 1, h, over)
                     c.rect(right, top, 1, h, over)
                 } else {
@@ -840,17 +852,26 @@ priv fn Painter.draw_markers(mut p: Painter, mut c: chart.canvas.Canvas, l: Layo
     let below = margin
     let was: i64 = -1
     let tall = size.to_f64()
+    let rows: Vec<u64> = Vec.with_capacity(s.markers.len())
+    let places: Vec<i64> = Vec.with_capacity(s.markers.len())
     for m in s.markers {
         // A marker between bars goes to the one before; one ahead of them all goes to the first.
         let i = lower_time(s.bars, m.time + 1)
         i = if i == 0 { 0 } else { i - 1 }
-        let index = at[i]
+        rows.push(i)
+        places.push(at[i])
+    }
+    // The nearest marker past each side is drawn too, however far off it is, and stacking starts with the first one drawn.
+    let (from, to) = seen(places, view, true)
+    for k in from..to {
+        let m = s.markers[k]
+        let i = rows[k]
+        let index = places[k]
         if index != was {
             above = margin
             below = margin
             was = index
         }
-        if index < view.0 - 1 || index > view.1 + 1 { continue }
         let bar = s.bars[i]
         let free = m.position is .AtPriceTop | .AtPriceBottom | .AtPriceMiddle
         let over_bar = m.position is .AboveBar | .AtPriceTop

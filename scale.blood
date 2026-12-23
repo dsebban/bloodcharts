@@ -46,6 +46,27 @@ priv fn TimeScale.settle(mut t: TimeScale) {
     if t.offset > most { t.offset = most }
 }
 
+/// Take in one more series, after which there are `count` times. The library keeps the offset in bounds after every step, so
+/// a chart that starts with a single bar can stay one bar further left.
+pub fn TimeScale.load(mut t: TimeScale, count: u64, earlier: bool) {
+    let was = t.base
+    let some = t.count > 0
+    t.count = count
+    let base = count.to_i64() - 1
+    if some {
+        t.settle()
+        let (left, right) = t.visible()
+        if base > was && !earlier && (was < left || was > right) {
+            t.offset -= (base - was).to_f64()
+            t.settle()
+        }
+    } else {
+        t.offset = std.f64.min(t.offset, t.width / t.spacing - std.num.min(count, 2).to_f64())
+    }
+    t.base = base
+    t.settle()
+}
+
 pub fn TimeScale.set_spacing(mut t: TimeScale, spacing: f64, o: chart.TimeScaleOptions) {
     let most = if o.max_bar_spacing > 0.0 { o.max_bar_spacing } else { t.width * 0.5 }
     t.spacing = std.f64.min(std.f64.max(spacing, o.min_bar_spacing), most)

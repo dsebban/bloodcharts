@@ -141,7 +141,7 @@ out/chart out/ours --against out/theirs cases/*.json
 
 ## What is proved
 
-`blood test` runs these. `node tools/plant.mjs` puts 31 mistakes into the code, one at a time, and checks that each makes its test fail.
+`blood test` runs these. `node tools/plant.mjs` puts 32 mistakes into the code, one at a time, and checks that each makes its test fail.
 
 Proved, by going through every case:
 

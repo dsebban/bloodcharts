@@ -116,7 +116,7 @@ priv fn some_charts(ask: Ask, fonts: Fonts, sources: [Source], lines: [u8], from
     }
     for i in from..to {
         let r = Report { source: label(sources[i]) }
-        try { one_chart(ask, i, sources[i], lines, mut kit, mut r)? } catch {
+        try { one_chart(ask, sources[i], lines, mut kit, mut r)? } catch {
             std.sys.IoError { kind, path } => r.trouble = .Some(Trouble { code: "file", at: path.clone(), why: std.text.show(kind) })
             chart.read.Wrong { at, why } => r.trouble = .Some(Trouble { code: "input", at: at.clone(), why: why.clone() })
             chart.draw.Unfit.Size => r.trouble = .Some(Trouble { code: "size", at: "width", why: "a chart must be 2 to 16384 pixels wide and high" })
@@ -140,7 +140,7 @@ priv fn label(s: Source) -> str {
     }
 }
 
-priv fn one_chart(ask: Ask, number: u64, source: Source, lines: [u8], mut kit: Kit, mut r: Report)
+priv fn one_chart(ask: Ask, source: Source, lines: [u8], mut kit: Kit, mut r: Report)
     needs { std.sys.Fs } fails { std.sys.IoError, chart.read.Wrong, chart.draw.Unfit, image.Error } {
     let read = match source {
         .File(path) => chart.read.named_chart_of(std.sys.Fs.read(path)?)?
@@ -176,7 +176,7 @@ priv fn one_chart(ask: Ask, number: u64, source: Source, lines: [u8], mut kit: K
             .None => image.png_encode(copied(kit.canvas))?
         }
         let path = "${ask.out}/${r.name}.png"
-        save(path, "${ask.out}/.${r.name}.$number.part", png)?
+        save(path, png)?
         r.picture = path
     }
     if ask.against is .Some(dir) {
@@ -186,24 +186,21 @@ priv fn one_chart(ask: Ask, number: u64, source: Source, lines: [u8], mut kit: K
     }
 }
 
-/// Put a whole file in place, or none. `Fs.write` would also wait until the disk has it, which takes longer than the picture did.
-priv fn save(path: str, part: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    try {
-        let fd = std.sys.Fs.open(part, .Truncate)?
-        try { std.sys.Fs.write_all(fd, bytes)? } catch {
-            e => {
-                std.sys.Fs.close(move fd)?
-                fail e
-            }
-        }
-        std.sys.Fs.close(move fd)?
-        std.sys.Fs.rename(part, path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            try { std.sys.Fs.remove(part)? } catch { _ => { } }
-            fail std.sys.IoError { kind, path: path.clone() }
+/// Put a whole file in place, or none. As with `Fs.write`, only its owner may read a new file, and a file that was there keeps its
+/// permissions: charts can be private. But `Fs.write` also waits until the disk has it, which takes longer than the picture did.
+fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = try {
+        let was = std.sys.Fs.stat(path)?
+        if was.kind is .File { was.mode.to_u32() & 0o777 } else { 0o600 }
+    } catch { _ => 0o600 }
+    let file = std.sys.AtomicFile.create(path, mode)?
+    try { file.write_all(bytes)? } catch {
+        e => {
+            file.abort()
+            fail e
         }
     }
+    file.commit()?
 }
 
 priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {

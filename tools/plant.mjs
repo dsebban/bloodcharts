@@ -29,6 +29,7 @@ const mistakes = [
   ['png.blood', 'if fresh { leaf += 1 } else { node += 1 }', 'if pick == leaf { leaf += 1 } else { node += 1 }', 'every set of six counts'],
   ['png.blood', 'if deepest <= most {', 'if deepest <= most + 1 {', 'every set of six counts'],
   ['png.blood', 'now & 0x0000_ff00 | 0x0001_0000).wrapping_sub(above & 0x0000_ff00)', 'now & 0x0000_ff00 | 0x0001_0000).wrapping_sub(above & 0x0000_fe00)', 'every small picture'],
+  ['cli/main.blood', '} catch { _ => 0o600 }', '} catch { _ => 0o644 }', 'only its owner may read'],
   ['overlay.blood', 'if o.text == w.text && o.side', 'if o.side', 'the same word at the same spot'],
   ['overlay.blood', 'near.left.floor() - near.left, near.top.floor() - near.top', '0.0, 0.0', 'no two words overlap'],
   ['overlay.blood', 'for t in taken { if at.meets(t)', 'for t in taken { if false && at.meets(t)', 'no two words overlap'],

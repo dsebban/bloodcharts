@@ -1,0 +1,21 @@
+/// What the command promises about the files it writes.
+namespace chart_cli
+
+test "only its owner may read a new picture, and writing one again keeps the permissions it had" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/bloodcharts-test-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let (one, two) = ("$dir/one.png", "$dir/two.png")
+        save(one, b"new")?
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(two), .CreateNew, 0o640)?)?
+        save(two, b"again")?
+        let (first, second) = (std.sys.Fs.stat(one)?.mode, std.sys.Fs.stat(two)?.mode)
+        let held = std.sys.Fs.read(two)?
+        let many = std.sys.Fs.list(dir)?.len()
+        std.sys.Fs.remove_tree(dir)?
+        assert first & 0o777 == 0o600
+        assert second & 0o777 == 0o640
+        assert held == b"again"
+        assert many == 2
+    }
+}

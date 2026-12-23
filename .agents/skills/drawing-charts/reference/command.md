@@ -2,7 +2,7 @@
 
 `chart OUT CHARTS... [--json] [--dry-run] [--fonts DIR] [--against DIR] [--layout] [--repeat N]`
 
-`OUT` is made when missing. A chart is a file, or `-` for one chart per line on standard input. The picture is `OUT/NAME.png`, where NAME is the chart's `name`, else its file name. Fonts come from `--fonts`, else `BLOODCHARTS_FONTS`, else `fonts` in the current folder.
+`OUT` is made when missing. A chart is a file, or `-` for one chart per line on standard input. The picture is `OUT/NAME.png`, where NAME is the chart's `name`, else its file name. Only its owner may read a new picture; one that is replaced keeps the permissions it had. Fonts come from `--fonts`, else `BLOODCHARTS_FONTS`, else `fonts` in the current folder.
 
 ## A chart's keys
 

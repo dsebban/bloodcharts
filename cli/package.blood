@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     entry: "chart_cli.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
+    test_caps: [.Fs]
     deps: [Dep { name: "chart", source: .Path { path: ".." } }, Dep { name: "image", source: .Blood }]
 }

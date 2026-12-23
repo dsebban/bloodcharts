@@ -51,6 +51,7 @@ comparison is exact: a pixel differs when any of its channels is off by one. 4,6
 | markers | 450,000 | 0 | 0 |
 | marks | 1,440,000 | 0 | 0 |
 | percent | 450,000 | 0 | 0 |
+| percent-label | 450,000 | 0 | 0 |
 | steps-1 | 450,000 | 0 | 0 |
 | steps | 450,000 | 0 | 0 |
 | ticks | 450,000 | 0 | 0 |

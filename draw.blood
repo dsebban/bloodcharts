@@ -347,7 +347,17 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
         if round > 0 && axis != l.axis { l.frames = 2 }
         l.axis = axis
         l.time.resize(std.f64.max(w.to_f64() - axis.to_f64(), 0.0), t)
-        if round == 0 { l.place_view(c) }
+        if round == 0 {
+            l.place_view(c)
+            // The same frame then measures once more and sets the view anew. By now price labels show what the new view gives them,
+            // while the scale's own labels are still the old ones.
+            let live = if axis > 0 { l.axis_width(c, mut p.regular, false) } else { 0 }
+            if live != axis {
+                l.axis = live
+                l.time.resize(std.f64.max(w.to_f64() - live.to_f64(), 0.0), t)
+                l.place_view(c)
+            }
+        }
         l.settle(c)
     }
     l

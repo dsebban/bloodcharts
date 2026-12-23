@@ -130,6 +130,12 @@ const all = {
   },
   // What the library shows when nothing is switched off: the last price as a dashed line and a label.
   usual: () => { const c = plain(32, 80, 'candlestick', {}); c.series[0].options = {}; return c },
+  // The last price's label gets longer once the view is set, because percentages count from the first bar in view.
+  'percent-label': () => {
+    const c = plain(37, 400, 'line', {lastValueVisible: true}, {chart: {rightPriceScale: {mode: 2}}})
+    c.series[0].data.forEach((d, i) => { d.value = Number((0.5 + i * 0.03).toFixed(2)) })
+    return c
+  },
   // Labels that would cover each other, near the ends of the scale as well.
   labels: () => {
     const c = plain(33, 60, 'bar', {priceLineVisible: true, lastValueVisible: true}, {chart: {rightPriceScale: {ticksVisible: true, scaleMargins: {top: 0, bottom: 0}}}})

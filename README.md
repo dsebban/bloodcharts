@@ -6,7 +6,7 @@ It draws bars, candles, histograms, straight and stepped lines (solid or dashed,
 last-price labels, on one pane with a right price scale (normal, logarithmic, percentage or indexed to 100, either way up) and a
 time scale.
 
-All 37 named and 4,600 random test charts match Chrome's picture in every pixel, with the Roboto font in `fonts/`. See
+All 38 named and 4,600 random test charts match Chrome's picture in every pixel, with the Roboto font in `fonts/`. See
 [cases](cases/README.md) for the setup and each chart's numbers, and [bench](bench/README.md) for the speed.
 
 Not there yet: curved lines, areas, baselines, point markers, a left scale, several panes, watermarks and the crosshair. Text is limited to the

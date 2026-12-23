@@ -101,6 +101,15 @@ const all = {
     for (const d of c.series[0].data) d.value = 100
     return c
   },
+  // What the library shows when nothing is switched off: the last price as a dashed line and a label.
+  usual: () => { const c = plain(32, 80, 'candlestick', {}); c.series[0].options = {}; return c },
+  // Labels that would cover each other, near the ends of the scale as well.
+  labels: () => {
+    const c = plain(33, 60, 'bar', {priceLineVisible: true, lastValueVisible: true}, {chart: {rightPriceScale: {ticksVisible: true, scaleMargins: {top: 0, bottom: 0}}}})
+    const p = c.series[0].data.map(d => d.close), lo = Math.min(...p), hi = Math.max(...p), at = [0, 0.01, 0.03, 0.45, 0.47, 0.5, 0.52, 0.98, 1]
+    c.series[0].priceLines = at.map((k, i) => ({price: lo + (hi - lo) * k, color: ['#d32f2f', '#ffeb3b', '#1976d2'][i % 3], lineWidth: 1, lineStyle: i % 5}))
+    return c
+  },
   steps: () => plain(20, 70, 'line', {lineType: 1, lineWidth: 2}),
   'steps-1': () => plain(20, 70, 'line', {lineType: 1, lineWidth: 1}),
   dashes: () => {
@@ -147,7 +156,7 @@ function random(rnd) {
     layout: {background: {type: 'solid', color: dark ? '#131722' : '#ffffff'}, textColor: rnd.pick(dark ? ['#fff', '#d1d4dc'] : ['#111', '#191919', '#777', BLUE]), fontSize: rnd.int(8, 24)},
     grid: {vertLines: grid(), horzLines: grid()},
     rightPriceScale: {mode: rnd.pick([0, 0, 0, 1, 2, 3]), invertScale: rnd.chance(0.15), borderVisible: rnd.chance(0.85), borderColor: color(), entireTextOnly: rnd.chance(0.5),
-      ticksVisible: rnd.chance(0.3), scaleMargins: {top: rnd.pick([0, 0.08, 0.2]), bottom: rnd.pick([0, 0.08, 0.1])}, visible: rnd.chance(0.92)},
+      ticksVisible: rnd.chance(0.3), scaleMargins: {top: rnd.pick([0, 0.08, 0.2]), bottom: rnd.pick([0, 0.08, 0.1])}, visible: rnd.chance(0.92), alignLabels: rnd.chance(0.85)},
     timeScale: {borderVisible: rnd.chance(0.85), borderColor: color(), timeVisible: step !== DAY && rnd.chance(0.8), secondsVisible: rnd.chance(0.5), ticksVisible: rnd.chance(0.3),
       allowBoldLabels: rnd.chance(0.8), rightOffset: rnd.pick([0, 0, 4, 2.5]), barSpacing: rnd.pick([6, 3, 11.5]), visible: rnd.chance(0.92)},
     crosshair: {mode: rnd.pick([0, 1, 2])},
@@ -156,13 +165,15 @@ function random(rnd) {
   for (let k = rnd.pick([1, 1, 2, 3]); k > 0; k--) {
     const type = rnd.pick(['bar', 'candlestick', 'line', 'histogram']), data = bars(rnd, rnd.chance(0.7) ? at : at.filter(() => rnd.chance(0.6)), scale)
     if (!data.length) continue
-    const o = {...quiet, priceFormat}
+    const o = {priceFormat, priceLineVisible: rnd.chance(0.5), lastValueVisible: rnd.chance(0.5), priceLineWidth: rnd.int(1, 4), priceLineStyle: style(),
+      priceLineSource: rnd.int(0, 1), priceLineColor: rnd.chance(0.3) ? color() : ''}
     if (type === 'bar') Object.assign(o, {upColor: color(), downColor: color(), thinBars: rnd.chance(0.6), openVisible: rnd.chance(0.7)})
     if (type === 'candlestick') Object.assign(o, {upColor: color(), downColor: color(), borderVisible: rnd.chance(0.7), wickVisible: rnd.chance(0.9), borderUpColor: color(), borderDownColor: color(), wickUpColor: color(), wickDownColor: color()})
     if (type === 'line') Object.assign(o, {color: color(), lineWidth: rnd.int(1, 4), lineType: rnd.pick([0, 0, 1]), lineStyle: rnd.chance(0.25) ? style() : 0})
     if (type === 'histogram') Object.assign(o, {color: color(), base: rnd.pick([0, data[0].close])})
     const s = {type, options: o, data: type === 'bar' || type === 'candlestick' ? data : values(data)}
-    if (rnd.chance(0.3)) s.priceLines = Array.from({length: rnd.int(1, 3)}, () => ({price: rnd.pick(data).close, color: color(), lineWidth: rnd.int(1, 4), lineStyle: style(), axisLabelVisible: false}))
+    if (rnd.chance(0.3)) s.priceLines = Array.from({length: rnd.int(1, 3)}, () => ({price: rnd.pick(data).close, color: color(), lineWidth: rnd.int(1, 4), lineStyle: style(), axisLabelVisible: rnd.chance(0.6),
+      axisLabelColor: rnd.chance(0.2) ? color() : '', axisLabelTextColor: rnd.chance(0.2) ? color() : ''}))
     if (rnd.chance(0.5)) {
       s.markers = Array.from({length: rnd.int(1, 8)}, () => rnd.int(0, data.length - 1)).sort((a, b) => a - b).map(i => ({time: data[i].time,
         position: rnd.pick(['aboveBar', 'belowBar', 'inBar']), shape: rnd.pick(['circle', 'square', 'arrowUp', 'arrowDown']), color: color(), size: rnd.pick([1, 1, 0.5, 2, 0]),

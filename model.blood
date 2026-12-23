@@ -45,6 +45,7 @@ pub struct PriceScaleOptions {
     pub margin_top: f64 = 0.2
     pub margin_bottom: f64 = 0.1
     pub minimum_width: f64 = 0.0
+    pub align_labels: bool = true  // move price labels apart where they would overlap
 }
 
 @derive(Copy)
@@ -130,16 +131,32 @@ pub struct Marker {
     pub price: f64 = 0.0
 }
 
-/// A level line across the pane, without a label on the price scale.
+/// A level line across the pane, with its price on the scale.
 @derive(Copy)
 pub struct PriceLine {
+    pub label: bool = true
+    pub label_color: Option<chart.canvas.Color> = .None       // the line's own colour when left out
+    pub label_text_color: Option<chart.canvas.Color> = .None  // black or white, whichever reads better
+
     pub price: f64
     pub color: chart.canvas.Color
     pub width: u32 = 1
     pub dash: LineStyle = .Solid
 }
 
+/// The level line at a series' last price.
+@derive(Copy)
+pub struct LastLine {
+    pub visible: bool = true
+    pub color: Option<chart.canvas.Color> = .None  // the bar's own colour when left out
+    pub width: u32 = 1
+    pub dash: LineStyle = .Dashed
+    pub in_view: bool = false  // go by the last bar in view instead of the last of all
+}
+
 pub struct Series {
+    pub last_line: LastLine = LastLine { }
+    pub last_label: bool = true  // write the last price in view on the scale
     pub style: Style
     pub bars: Vec<Bar>  // in time order, one for each time
     pub markers: Vec<Marker> = []

@@ -129,7 +129,7 @@ priv fn Path.add_reversed(mut p: Path, other: Path) {
 }
 
 const NEARLY_ZERO: f32 = 0.000244140625
-const ROOT_HALF: f32 = 0.70710678118
+pub const ROOT_HALF: f32 = 0.70710678118
 
 /// Adds the arc from one unit vector to another around `pivot`.
 priv fn add_arc(mut out: Path, from: Pt, to: Pt, clockwise: bool, radius: f32, pivot: Pt) {

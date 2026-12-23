@@ -47,6 +47,13 @@ priv fn color(v: std.json.Value, key: str, usual: chart.canvas.Color) -> chart.c
     chart.canvas.Color.parse(s) ?? fail wrong(key, "is not a colour")
 }
 
+/// A colour that may be missing or empty.
+priv fn own_color(v: std.json.Value, key: str) -> Option<chart.canvas.Color> fails { Wrong } {
+    let s = text(v, key)? ?? ""
+    if s.len() == 0 { return .None }
+    .Some(chart.canvas.Color.parse(s) ?? fail wrong(key, "is not a colour"))
+}
+
 /// A choice Lightweight Charts numbers from 0.
 priv fn choice<T: std.Copy>(v: std.json.Value, key: str, from: [T]) -> Option<T> fails { Wrong } {
     if v.get_view(key).is_none() { return .None }
@@ -109,7 +116,7 @@ priv fn options(v: std.json.Value) -> chart.Options fails { Wrong } {
     }
     if v.get_view("rightPriceScale") is .Some(p) {
         only(p, "rightPriceScale", ["visible", "mode", "invertScale", "borderVisible", "borderColor", "entireTextOnly", "ticksVisible",
-            "scaleMargins", "minimumWidth"])?
+            "scaleMargins", "minimumWidth", "alignLabels"])?
         let s = o.price_scale
         s.visible = yes(p, "visible", s.visible)?
         s.mode = choice(p, "mode", MODES)? ?? s.mode
@@ -119,6 +126,7 @@ priv fn options(v: std.json.Value) -> chart.Options fails { Wrong } {
         s.entire_text_only = yes(p, "entireTextOnly", s.entire_text_only)?
         s.ticks_visible = yes(p, "ticksVisible", s.ticks_visible)?
         s.minimum_width = number(p, "minimumWidth", s.minimum_width)?
+        s.align_labels = yes(p, "alignLabels", s.align_labels)?
         if p.get_view("scaleMargins") is .Some(m) {
             only(m, "scaleMargins", ["top", "bottom"])?
             s.margin_top = number(m, "top", s.margin_top)?
@@ -151,6 +159,12 @@ priv fn options(v: std.json.Value) -> chart.Options fails { Wrong } {
     o
 }
 
+priv fn line_width(v: std.json.Value, key: str, usual: u32) -> u32 fails { Wrong } {
+    let n = whole(v, key, usual)?
+    if n < 1 || n > 4 { fail wrong(key, "must be 1 to 4") }
+    n
+}
+
 const UP: chart.canvas.Color = chart.canvas.Color { r: 0x26, g: 0xa6, b: 0x9a }
 const DOWN: chart.canvas.Color = chart.canvas.Color { r: 0xef, g: 0x53, b: 0x50 }
 
@@ -158,12 +172,11 @@ priv fn pair(v: std.json.Value, up: str, down: str) -> chart.Colors fails { Wron
     chart.Colors { up: color(v, up, UP)?, down: color(v, down, DOWN)? }
 }
 
-const COMMON: [str; 3] = ["priceLineVisible", "lastValueVisible", "priceFormat"]
+const COMMON: [str; 7] = ["priceLineVisible", "priceLineColor", "priceLineWidth", "priceLineStyle", "priceLineSource",
+    "lastValueVisible", "priceFormat"]
 
 priv fn style(v: std.json.Value, kind: str) -> chart.Style fails { Wrong } {
     let known: Vec<str> = [c.clone() for c in COMMON]
-    if yes(v, "priceLineVisible", true)? { fail wrong("priceLineVisible", "must be false; the last-price line isn't supported") }
-    if yes(v, "lastValueVisible", true)? { fail wrong("lastValueVisible", "must be false; the last-price label isn't supported") }
     let own: Vec<str> = if kind == "bar" {
         ["upColor", "downColor", "openVisible", "thinBars"]
     } else if kind == "candlestick" {
@@ -187,8 +200,7 @@ priv fn style(v: std.json.Value, kind: str) -> chart.Style fails { Wrong } {
         }
     } else if kind == "line" {
         if yes(v, "pointMarkersVisible", false)? { fail wrong("pointMarkersVisible", "not supported") }
-        let width = whole(v, "lineWidth", 3)?
-        if width < 1 || width > 4 { fail wrong("lineWidth", "must be 1 to 4") }
+        let width = line_width(v, "lineWidth", 3)?
         .Line {
             color: color(v, "color", chart.canvas.Color { r: 0x21, g: 0x96, b: 0xf3 })?, width
             dash: choice(v, "lineStyle", DASHES)? ?? .Solid, shape: choice(v, "lineType", SHAPES)? ?? .Simple
@@ -258,6 +270,11 @@ priv fn series(v: std.json.Value) -> chart.Series fails { Wrong } {
     let kind = text(v, "type")? ?? fail wrong("type", "is missing")
     let .Some(o) = v.get_view("options") else { fail wrong("options", "is missing") }
     let s = chart.Series { style: style(o, kind)?, bars: [], autoscale: yes(v, "autoscale", true)? }
+    s.last_label = yes(o, "lastValueVisible", true)?
+    s.last_line = chart.LastLine {
+        visible: yes(o, "priceLineVisible", true)?, color: own_color(o, "priceLineColor")?, width: line_width(o, "priceLineWidth", 1)?
+        dash: choice(o, "priceLineStyle", DASHES)? ?? .Dashed, in_view: choice(o, "priceLineSource", [false, true])? ?? false
+    }
     if o.get_view("priceFormat") is .Some(f) {
         only(f, "priceFormat", ["type", "precision", "minMove"])?
         s.precision = whole(f, "precision", 2)?
@@ -272,11 +289,12 @@ priv fn series(v: std.json.Value) -> chart.Series fails { Wrong } {
     }
     for i in 0..count(v, "priceLines") {
         let p = item(v, "priceLines", i)?
-        only(p, "priceLines", ["price", "color", "lineWidth", "lineStyle", "axisLabelVisible", "title"])?
-        if yes(p, "axisLabelVisible", true)? { fail wrong("axisLabelVisible", "must be false; labels of level lines aren't supported") }
+        only(p, "priceLines", ["price", "color", "lineWidth", "lineStyle", "axisLabelVisible", "axisLabelColor", "axisLabelTextColor"])?
         s.price_lines.push(chart.PriceLine {
             price: number(p, "price", 0.0)?, color: color(p, "color", chart.canvas.Color { r: 0xff, g: 0, b: 0 })?
-            width: whole(p, "lineWidth", 1)?, dash: choice(p, "lineStyle", DASHES)? ?? .Dashed
+            width: line_width(p, "lineWidth", 1)?, dash: choice(p, "lineStyle", DASHES)? ?? .Dashed
+            label: yes(p, "axisLabelVisible", true)?, label_color: own_color(p, "axisLabelColor")?
+            label_text_color: own_color(p, "axisLabelTextColor")?
         })
     }
     s

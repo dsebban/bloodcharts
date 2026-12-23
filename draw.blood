@@ -289,6 +289,7 @@ priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer, s
         texts.push(l.labels[0].clone())
         texts.push(l.labels[l.labels.len() - 1].clone())
     }
+    for tag in l.tags(c).0 { texts.push(tag.text.clone()) }
     if sized && l.time.count > 0 && c.options.crosshair_labels && c.series.len() > 0 {
         let format = (c.series[0].precision, c.series[0].min_move)
         let a = l.price.logical_at(1.0)
@@ -372,6 +373,7 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
     if l.axis > 0 {
         out.enter(clipped(chart.canvas.Area { x: pane.w, y: 0, w: l.axis.to_i32(), h: pane.h }, whole))
         p.draw_prices(mut out, l, o)
+        p.draw_tags(mut out, c, l)
     }
     if t_visible(o) {
         out.enter(clipped(chart.canvas.Area { x: 0, y: pane.h, w: pane.w, h: l.foot.to_i32() }, whole))
@@ -503,6 +505,141 @@ priv fn Painter.draw_times(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout
     }
 }
 
+// ---- price labels ----
+
+/// A price on a coloured ground, on the price scale.
+priv struct Tag {
+    y: f64      // the price's own height
+    shown: f64  // where the label goes once none overlap
+    text: str
+    ground: chart.canvas.Color
+    ink: chart.canvas.Color
+}
+
+/// The colour a series gives a bar, which its last-price line and label take over.
+priv fn tint(style: chart.Style, b: chart.Bar) -> chart.canvas.Color {
+    if b.color is .Some(own) { return own }
+    match style {
+        .Bars { colors, .. } => if b.open <= b.close { colors.up } else { colors.down }
+        .Candles { body, .. } => if b.open <= b.close { body.up } else { body.down }
+        .Line { color, .. } => color
+        .Histogram { color, .. } => color
+    }
+}
+
+/// Black or white, whichever reads better on this colour.
+priv fn contrast(c: chart.canvas.Color) -> chart.canvas.Color {
+    let light = 0.199 * c.r.to_f64() + 0.687 * c.g.to_f64() + 0.114 * c.b.to_f64()
+    if light > 160.0 { chart.canvas.Color { r: 0, g: 0, b: 0 } } else { chart.canvas.Color { r: 255, g: 255, b: 255 } }
+}
+
+/// Every price label, series by series, and the height the library sorts them around: the first series' last price in view.
+priv fn Layout.tags(l: Layout, c: chart.Chart) -> (Vec<Tag>, f64) {
+    let out: Vec<Tag> = []
+    let centre: f64 = 0.0
+    if l.time.count == 0 || c.series.len() == 0 { return (out, centre) }
+    let view = l.time.visible()
+    let mode = l.price.mode
+    let format = (c.series[0].precision, c.series[0].min_move)
+    for i in 0..c.series.len() {
+        let s = c.series[i]
+        let .Some(first) = first_value(s, l.at[i], view) else { continue }
+        let scale = l.price
+        scale.first = first
+        let to = lower(l.at[i], view.1 + 1)
+        if to > 0 {
+            let bar = s.bars[to - 1]
+            let y = scale.price_y(bar.close)
+            if i == 0 { centre = y }
+            if s.last_label {
+                let ground = s.last_line.color ?? tint(s.style, bar)
+                out.push(Tag { y, shown: y, text: scale_label(scale.unlogical(bar.close), mode, format), ground, ink: contrast(ground) })
+            }
+        }
+        for line in s.price_lines {
+            if !line.label { continue }
+            let y = scale.price_y(line.price)
+            let ground = line.label_color ?? line.color
+            let ink = line.label_text_color ?? contrast(ground)
+            out.push(Tag { y, shown: y, text: scale_label(scale.unlogical(line.price), mode, format), ground, ink })
+        }
+    }
+    (out, centre)
+}
+
+/// Move labels apart: those above `centre` upwards, the others down, and none past the ends while there is room.
+priv fn part_tags(mut tags: Vec<Tag>, centre: f64, height: f64, tall: f64) {
+    let up: Vec<u64> = [i for i in 0..tags.len() if tags[i].y <= centre]
+    let down: Vec<u64> = [i for i in 0..tags.len() if tags[i].y > centre]
+    let ys: Vec<f64> = [t.y for t in tags]
+    up.sort_by { a, b => ys[b].cmp(ys[a]) }
+    if up.len() > 0 && down.len() > 0 { down.push(up[0]) }
+    down.sort_by { a, b => ys[a].cmp(ys[b]) }
+    let half = (tall / 2.0).floor()
+    for t in mut tags {
+        if t.y > 0.0 - half && t.y < half { t.shown = half }
+        if t.y > height - half && t.y < height + half { t.shown = height - half }
+    }
+    spread(mut tags, up, 1.0, height, tall)
+    spread(mut tags, down, -1.0, height, tall)
+}
+
+priv fn spread(mut tags: Vec<Tag>, order: [u64], way: f64, height: f64, tall: f64) {
+    if order.len() == 0 { return }
+    let group: u64 = 0
+    let start = tags[order[0]].shown
+    let room = std.f64.max(0.0, if way > 0.0 { height / 2.0 - (start - tall / 2.0) } else { start - tall / 2.0 - height / 2.0 })
+    for i in 1..order.len() {
+        let y = tags[order[i]].shown
+        let before = tags[order[i - 1]].shown
+        let overlaps = if way > 0.0 { y > before - tall } else { y < before + tall }
+        if !overlaps {
+            group = i
+            room = if way > 0.0 { before - tall - y } else { y - (before + tall) }
+            continue
+        }
+        let moved = before - tall * way
+        tags[order[i]].shown = moved
+        let edge = moved - way * tall / 2.0
+        let past = if way > 0.0 { edge < 0.0 } else { edge > height }
+        if past && room > 0.0 {
+            let shift = std.f64.min(if way > 0.0 { -1.0 - edge } else { edge - height }, room)
+            for k in group..order.len() { tags[order[k]].shown += way * shift }
+            room -= shift
+        }
+    }
+}
+
+priv fn Painter.draw_tags(mut p: Painter, mut c: chart.canvas.Canvas, chart_: chart.Chart, l: Layout) {
+    let o = chart_.options
+    let size = o.font_size.to_f64()
+    let (tags, centre) = l.tags(chart_)
+    let edge = 2.5 / 12.0 * size
+    let tall = size + edge + edge
+    if o.price_scale.align_labels { part_tags(mut tags, centre, l.price.height, tall) }
+    let pad = size / 12.0 * TICK
+    let high = whole(tall)
+    if high % 2 == 0 { high += 1 }
+    for t in tags {
+        let wide = whole(BORDER + pad + pad + p.regular.width(even_digits(t.text), o.font_size).ceil() + TICK).to_f64()
+        let middle = whole(t.shown)
+        let top = middle - high / 2
+        let bottom = top + high
+        let ground = chart.canvas.Color { r: t.ground.r, g: t.ground.g, b: t.ground.b }
+        p.path.clear()
+        p.path.move_to(chart.path.at(0.0, top.to_f64()))
+        p.path.line_to(chart.path.at(wide - 2.0, top.to_f64()))
+        p.path.conic_to(chart.path.at(wide, top.to_f64()), chart.path.at(wide, top.to_f64() + 2.0), chart.path.ROOT_HALF)
+        p.path.line_to(chart.path.at(wide, bottom.to_f64() - 2.0))
+        p.path.conic_to(chart.path.at(wide, bottom.to_f64()), chart.path.at(wide - 2.0, bottom.to_f64()), chart.path.ROOT_HALF)
+        p.path.line_to(chart.path.at(0.0, bottom.to_f64()))
+        p.pen.fill(mut c, p.path, ground.premultiplied())
+        if o.price_scale.ticks_visible { c.rect(0, middle, 5, 1, t.ink.premultiplied()) }
+        let lean = p.regular.lean(even_digits(t.text), o.font_size)
+        p.regular.write(mut c, t.text, TICK + pad, (top + bottom).to_f64() / 2.0 + lean, o.font_size, t.ink)
+    }
+}
+
 // ---- series ----
 
 const BASE_LINE: chart.canvas.Color = chart.canvas.Color { r: 0xb2, g: 0xb5, b: 0xbe }
@@ -537,6 +674,12 @@ priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: 
             let (from, to) = seen(at, view, true)
             p.draw_line(mut c, l.time, scale, s.bars[from..to], at[from..to], color, width, shape, dash)
         }
+    }
+    let to = if s.last_line.in_view { lower(at, view.1 + 1) } else { at.len() }
+    if s.last_line.visible && to > 0 {
+        let bar = s.bars[to - 1]
+        let over = (s.last_line.color ?? tint(s.style, bar)).premultiplied()
+        p.level(mut c, whole(scale.price_y(bar.close)), w, s.last_line.width.to_i64(), s.last_line.dash, over)
     }
     for line in s.price_lines {
         p.level(mut c, whole(scale.price_y(line.price)), w, line.width.to_i64(), line.dash, line.color.premultiplied())

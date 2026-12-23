@@ -97,6 +97,17 @@ const all = {
       .map(([i, position, text]) => ({time: at[i], position, shape: 'circle', color: BLUE, text, size: 0, price: i === 60 ? d[i].low : d[i].high}))
     return c
   },
+  // Ranges shaded behind the bars. The second overlaps the first and is see-through; the third starts and ends on days without a
+  // bar; the fourth leaves the pane on three sides; the last is a single bar wide and has no height.
+  boxes: () => {
+    const c = house(35, 160), d = c.series[0].data
+    const box = (a, b, color) => { const part = d.slice(a, b + 1); return {from: d[a].time, to: d[b].time, low: Math.min(...part.map(x => x.low)), high: Math.max(...part.map(x => x.high)), color} }
+    const next = (t, days) => day(Date.parse(t) / 1000 + days * DAY), friday = d.findIndex((x, i) => i > 74 && new Date(x.time).getUTCDay() === 5)
+    c.series[0].boxes = [box(16, 60, '#dce8fb'), box(45, 72, 'rgba(211, 47, 47, 0.2)'),
+      {...box(friday + 1, friday + 20, '#e3f4e1'), from: next(d[friday].time, 1), to: next(d[friday + 20].time, 1)},
+      {...box(130, 159, 'rgba(255, 193, 7, 0.35)'), to: '2030-01-01', low: -1000, high: 100000}, {...box(120, 120, '#7b1fa2'), low: d[120].close, high: d[120].close}]
+    return c
+  },
   bars: () => plain(10, 120, 'bar', {}),
   'bars-thick': () => plain(11, 60, 'bar', {thinBars: false, openVisible: false}),
   candles: () => plain(12, 100, 'candlestick', {}),
@@ -196,6 +207,10 @@ function random(rnd) {
         ...(rnd.chance(0.7) ? {text: rnd.pick(['A', 'Turn', 'AV 31%', 'office', 'Very long words here', 'Tj.', '−2,5'])} : {})}))
       s.markersOptions = {autoScale: rnd.chance(0.5)}
     }
+    if (rnd.chance(0.4)) s.boxes = Array.from({length: rnd.int(1, 3)}, () => {
+      const [from, to] = [rnd.pick(data), rnd.pick(data)].map(d => d.time).sort((a, b) => a < b ? -1 : 1)
+      return {from, to, low: rnd.pick(data).close * rnd.pick([1, 0.99, 0.2]), high: rnd.pick(data).close * rnd.pick([1, 1.01, 5]), color: color()}
+    })
     if (rnd.chance(0.15) && series.length) s.autoscale = false
     series.push(s)
   }

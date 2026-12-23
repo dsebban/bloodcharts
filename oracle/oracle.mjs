@@ -22,6 +22,21 @@ async function draw(doc) {
     const face = new FontFace('Chart', `url(data:font/ttf;base64,${f.data})`, {weight: f.weight})
     document.fonts.add(await face.load())
   }
+  // The library has no boxes, so they are drawn by a plugin like the rectangle in its plugin examples.
+  const times = [...new Set(doc.series.flatMap(s => s.data.map(d => d.time)))].sort((a, b) => a < b ? -1 : 1)
+  const shade = (chart, series, b) => {
+    const from = times.find(t => t >= b.from), to = times.findLast(t => t <= b.to)
+    if (from === undefined || to === undefined || from > to) return
+    const draw = target => target.useBitmapCoordinateSpace(({context, horizontalPixelRatio: h, verticalPixelRatio: v}) => {
+      const x = [from, to].map(t => chart.timeScale().timeToCoordinate(t)), y = [b.low, b.high].map(p => series.priceToCoordinate(p))
+      if ([...x, ...y].includes(null)) return
+      const [x0, x1] = x.map(n => Math.round(n * h)), [y0, y1] = y.map(n => Math.round(n * v))
+      context.fillStyle = b.color
+      context.fillRect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0) + 1, Math.abs(y1 - y0) + 1)
+    })
+    const views = [{zOrder: () => 'bottom', renderer: () => ({draw})}]
+    series.attachPrimitive({paneViews: () => views})
+  }
   const build = () => {
     const box = document.getElementById('c')
     box.replaceChildren()
@@ -42,6 +57,7 @@ async function draw(doc) {
     // Markers come last: the library keeps the bar numbers it finds when they are added, and later series would shift them.
     doc.series.forEach((s, i) => {
       for (const l of s.priceLines ?? []) made[i].createPriceLine(l)
+      for (const b of s.boxes ?? []) shade(chart, made[i], b)
       if (s.markers) L.createSeriesMarkers(made[i], s.markers, s.markersOptions ?? {})
     })
     if (doc.visible) chart.timeScale().setVisibleLogicalRange(doc.visible)
@@ -50,14 +66,14 @@ async function draw(doc) {
     return {chart, made, ms: performance.now() - start}
   }
   let last = build()
-  const times = [last.ms]
-  for (let i = 1; i < (doc.repeat ?? 1); i++) { last.chart.remove(); last = build(); times.push(last.ms) }
+  const took = [last.ms]
+  for (let i = 1; i < (doc.repeat ?? 1); i++) { last.chart.remove(); last = build(); took.push(last.ms) }
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
   const {chart, made} = last
   const t = chart.timeScale(), geometry = {timeWidth: t.width(), timeHeight: t.height(), barSpacing: t.options().barSpacing,
     range: t.getVisibleLogicalRange(), priceScaleWidth: chart.priceScale('right').width(),
     series: made.map((s, i) => doc.series[i].data.slice(0, 400).map(d => [t.timeToCoordinate(d.time), s.priceToCoordinate(d.close ?? d.value)]))}
-  return {geometry, times}
+  return {geometry, times: took}
 }
 
 // One Chrome at a time on this machine. The file names who has it, so a run that was killed outright can be cleaned up after.

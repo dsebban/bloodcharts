@@ -67,8 +67,8 @@ const MODES: [chart.ScaleMode; 4] = [.Normal, .Logarithmic, .Percentage, .Indexe
 const SHAPES: [chart.LineType; 2] = [.Simple, .WithSteps]
 
 /// Seconds since 1970, from a number of them or a date like 2024-01-31.
-priv fn time(v: std.json.Value) -> i64 fails { Wrong } {
-    let .Some(x) = v.get_view("time") else { fail wrong("time", "is missing") }
+priv fn time(v: std.json.Value, key: str) -> i64 fails { Wrong } {
+    let .Some(x) = v.get_view(key) else { fail wrong(key, "is missing") }
     if x.as_i64() is .Some(n) { return n }
     let s = x.as_str() ?? ""
     let b = std.bytes.of_str(s)
@@ -211,7 +211,7 @@ priv fn style(v: std.json.Value, kind: str) -> chart.Style fails { Wrong } {
 }
 
 priv fn bar(v: std.json.Value) -> chart.Bar fails { Wrong } {
-    let t = time(v)?
+    let t = time(v, "time")?
     let own: Option<chart.canvas.Color> = if v.get_view("color").is_some() { .Some(color(v, "color", UP)?) } else { .None }
     let b = if v.get_view("value").is_some() {
         only(v, "data", ["time", "value", "color"])?
@@ -249,7 +249,7 @@ priv fn marker(v: std.json.Value) -> chart.Marker fails { Wrong } {
     let position = named(v, "position", POSITIONS)?
     if (position is .AtPriceTop | .AtPriceBottom | .AtPriceMiddle) && v.get_view("price").is_none() { fail wrong("price", "is missing") }
     chart.Marker {
-        time: time(v)?, position, shape: named(v, "shape", MARKS)?, color: color(v, "color", chart.canvas.Color { r: 0, g: 0, b: 0 })?
+        time: time(v, "time")?, position, shape: named(v, "shape", MARKS)?, color: color(v, "color", chart.canvas.Color { r: 0, g: 0, b: 0 })?
         text: text(v, "text")? ?? "", size: number(v, "size", 1.0)?, price: number(v, "price", 0.0)?
     }
 }
@@ -266,7 +266,7 @@ priv fn item(v: std.json.Value, key: str, i: u64) -> view std.json.Value from { 
 }
 
 priv fn series(v: std.json.Value) -> chart.Series fails { Wrong } {
-    only(v, "series", ["type", "options", "data", "markers", "markersOptions", "priceLines", "autoscale"])?
+    only(v, "series", ["type", "options", "data", "markers", "markersOptions", "priceLines", "boxes", "autoscale"])?
     let kind = text(v, "type")? ?? fail wrong("type", "is missing")
     let .Some(o) = v.get_view("options") else { fail wrong("options", "is missing") }
     let s = chart.Series { style: style(o, kind)?, bars: [], autoscale: yes(v, "autoscale", true)? }
@@ -295,6 +295,15 @@ priv fn series(v: std.json.Value) -> chart.Series fails { Wrong } {
             width: line_width(p, "lineWidth", 1)?, dash: choice(p, "lineStyle", DASHES)? ?? .Dashed
             label: yes(p, "axisLabelVisible", true)?, label_color: own_color(p, "axisLabelColor")?
             label_text_color: own_color(p, "axisLabelTextColor")?
+        })
+    }
+    for i in 0..count(v, "boxes") {
+        let b = item(v, "boxes", i)?
+        only(b, "boxes", ["from", "to", "low", "high", "color"])?
+        for key in ["low", "high", "color"] { if b.get_view(key).is_none() { fail wrong(key, "is missing") } }
+        s.boxes.push(chart.Box {
+            from: time(b, "from")?, to: time(b, "to")?, low: number(b, "low", 0.0)?, high: number(b, "high", 0.0)?
+            color: color(b, "color", chart.canvas.Color { r: 0, g: 0, b: 0 })?
         })
     }
     s

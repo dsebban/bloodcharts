@@ -105,6 +105,9 @@ priv fn check(c: chart.Chart) fails { Unfit } {
             if k > 0 && b.time <= s.bars[k - 1].time { fail .Unordered { series: i } }
             if !(b.open + b.high + b.low + b.close).is_finite() { fail .NotANumber { series: i } }
         }
+        for b in s.boxes {
+            if !(b.low + b.high).is_finite() { fail .NotANumber { series: i } }
+        }
     }
 }
 
@@ -396,6 +399,7 @@ pub fn Painter.draw_on(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Ch
 }
 
 priv fn Painter.draw_pane(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart, l: Layout, marks: [chart.scale.TimeMark]) {
+    for i in 0..c.series.len() { draw_boxes(mut out, l, c.series[i], l.at[i]) }
     p.draw_grid(mut out, l, marks, c.options)
     for i in 0..c.series.len() { p.draw_series(mut out, c, l, i) }
 }
@@ -649,6 +653,30 @@ priv fn Painter.draw_tags(mut p: Painter, mut c: chart.canvas.Canvas, chart_: ch
 // ---- series ----
 
 const BASE_LINE: chart.canvas.Color = chart.canvas.Color { r: 0xb2, g: 0xb5, b: 0xbe }
+
+/// The library has no boxes of its own. These follow the rectangle in its plugin examples, which takes in both its edge pixels.
+priv fn draw_boxes(mut c: chart.canvas.Canvas, l: Layout, s: chart.Series, at: [i64]) {
+    if s.boxes.len() == 0 || l.time.count == 0 { return }
+    let .Some(first) = first_value(s, at, l.time.visible()) else { return }
+    let scale = l.price
+    scale.first = first
+    let w = c.area.w.to_f64()
+    let h = c.area.h.to_f64()
+    for b in s.boxes {
+        let from = lower(l.times, b.from)
+        let end = lower(l.times, b.to + 1)
+        if from >= end { continue }
+        let y1 = scale.price_y(b.low)
+        let y2 = scale.price_y(b.high)
+        if !(y1 + y2).is_finite() { continue }
+        // Two pixels past the pane are as good as any further.
+        let left = whole(std.f64.max(l.time.x(from.to_i64()), -2.0))
+        let right = whole(std.f64.min(l.time.x(end.to_i64() - 1), w + 2.0))
+        let top = whole(std.f64.max(std.f64.min(y1, y2), -2.0))
+        let bottom = whole(std.f64.min(std.f64.max(y1, y2), h + 2.0))
+        c.rect(left, top, right - left + 1, bottom - top + 1, b.color.premultiplied())
+    }
+}
 
 priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: chart.Chart, l: Layout, i: u64) {
     let s = chart_.series[i]

@@ -131,6 +131,16 @@ pub struct Marker {
     pub price: f64 = 0.0
 }
 
+/// A filled box behind the grid and the bars, for shading part of a chart. It doesn't move the price scale.
+@derive(Copy)
+pub struct Box {
+    pub from: i64  // it covers the bars from this time to that one; its sides run through their middles
+    pub to: i64
+    pub low: f64
+    pub high: f64
+    pub color: chart.canvas.Color
+}
+
 /// A level line across the pane, with its price on the scale.
 @derive(Copy)
 pub struct PriceLine {
@@ -162,6 +172,7 @@ pub struct Series {
     pub markers: Vec<Marker> = []
     pub markers_autoscale: bool = true
     pub price_lines: Vec<PriceLine> = []
+    pub boxes: Vec<Box> = []
     pub autoscale: bool = true
     pub precision: u32 = 2
     pub min_move: f64 = 0.01

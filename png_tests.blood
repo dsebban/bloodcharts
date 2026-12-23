@@ -1,0 +1,104 @@
+/// The parts of a PNG file that have a finite number of cases, and small pictures whole.
+namespace chart.png
+
+// RFC 1951, section 3.2.5: where each symbol's lengths and distances start.
+const LENGTH_FROM: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_BITS: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DISTANCE_FROM: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DISTANCE_BITS: [u64; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+/// Every distance, and every length among them.
+struct Repeats { }
+
+impl verify.Model<u64, bool> for Repeats {
+    fn init(_m: Self, mut out: Vec<u64>) { for n in 1..REACH + 1 { out.push(n) } }
+    fn actions(_m: Self, _n: u64, mut _out: Vec<bool>) { }
+    fn step(_m: Self, _n: u64, _b: bool) -> Option<u64> { .None }
+
+    fn check(_m: Self, n: u64, mut broken: Vec<verify.FailureId>) {
+        let (d, bits, extra) = distance_code(n - 1)
+        if DISTANCE_FROM[d] + extra != n || DISTANCE_BITS[d] != bits || extra >> bits != 0 {
+            broken.push(verify.FailureId.invariant("distance", .Custom("reads back as another")))
+        }
+        if n >= 3 && n <= LONGEST {
+            let (l, bits, extra) = length_code(n)
+            if LENGTH_FROM[l - 257] + extra != n || LENGTH_BITS[l - 257] != bits || extra >> bits != 0 {
+                broken.push(verify.FailureId.invariant("length", .Custom("reads back as another")))
+            }
+        }
+    }
+}
+
+test "every length and distance reads back as itself" {
+    let proof = verify.spec<Repeats, u64, bool>(Repeats { }).try_explore(.{ name: "repeats", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 32768
+}
+
+/// How often each of up to six symbols occurs. The heavy counts force long codes, which then have to be cut.
+struct Counts { }
+
+impl verify.Model<Vec<u32>, u32> for Counts {
+    fn init(_m: Self, mut out: Vec<Vec<u32>>) { out.push([]) }
+
+    fn actions(_m: Self, counts: Vec<u32>, mut out: Vec<u32>) {
+        if counts.len() < 6 { for n in [0u32, 1, 2, 3, 9, 100] { out.push(n) } }
+    }
+
+    fn step(_m: Self, counts: Vec<u32>, n: u32) -> Option<Vec<u32>> {
+        let more = counts.clone()
+        more.push(n)
+        .Some(more)
+    }
+
+    fn check(_m: Self, counts: Vec<u32>, mut broken: Vec<verify.FailureId>) {
+        let used: u64 = 0
+        for n in counts { if n > 0 { used += 1 } }
+        for most in 3u32..6 {
+            let lens = lengths(counts, most)
+            let filled: u64 = 0  // in 32nds of all the codes there are
+            for i in 0..counts.len() {
+                let l = lens[i].to_u32()
+                if (l > 0) != (counts[i] > 0) || l > most { broken.push(verify.FailureId.invariant("codes", .Custom("missing or too long"))) }
+                if l > 0 && l <= 5 { filled += 32 >> l.to_u64() }
+            }
+            if used >= 2 && filled != 32 { broken.push(verify.FailureId.invariant("codes", .Custom("not a whole code"))) }
+        }
+    }
+}
+
+test "every set of six counts gets a whole code that is short enough" {
+    let proof = verify.spec<Counts, Vec<u32>, u32>(Counts { }).try_explore(.{ name: "counts", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 55987  // (6^7 - 1) / 5
+}
+
+/// Every picture of 4 by 3 pixels in two colours.
+struct Pictures { }
+
+impl verify.Model<u32, bool> for Pictures {
+    fn init(_m: Self, mut out: Vec<u32>) { for n in 0u32..4096 { out.push(n) } }
+    fn actions(_m: Self, _n: u32, mut _out: Vec<bool>) { }
+    fn step(_m: Self, _n: u32, _b: bool) -> Option<u32> { .None }
+
+    fn check(_m: Self, n: u32, mut broken: Vec<verify.FailureId>) {
+        let c = chart.canvas.Canvas.new()
+        c.restart(4, 3, chart.canvas.WHITE)
+        for i in 0u32..12 {
+            if n >> i & 1 == 1 { c.rect((i % 4).to_i64(), (i / 4).to_i64(), 1, 1, 0xffd9_5700) }
+        }
+        let e = Encoder.new()
+        let file = e.encode(c) ?? []
+        let same = match (try image.decode(file, image.Caps.default())) {
+            .Ok(back) => back.w == 4 && back.h == 3 && back.pixels == c.px
+            .Err(_) => false
+        }
+        if !same { broken.push(verify.FailureId.invariant("file", .Custom("reads back as another picture"))) }
+    }
+}
+
+test "every small picture in two colours reads back pixel for pixel" {
+    let proof = verify.spec<Pictures, u32, bool>(Pictures { }).try_explore(.{ name: "pictures", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 4096
+}

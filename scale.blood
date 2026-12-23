@@ -162,7 +162,7 @@ pub struct TimeMark {
 }
 
 /// The bars to label: the weightiest first, and lighter ones only where they keep `apart` bars from every chosen one.
-pub fn time_marks(given: [u32], apart: i64) -> Vec<TimeMark> {
+pub fn time_marks(given: [u32], apart: i64) -> Vec<TimeMark> requires apart >= 1 {
     let kinds: Vec<u32> = []
     for w in given {
         if !kinds.contains(w) { kinds.push(w) }

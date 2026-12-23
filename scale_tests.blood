@@ -1,0 +1,150 @@
+/// The calendar and the label rule, for every case in reach.
+namespace chart.scale
+
+// ---- the calendar ----
+
+/// A date that moves on one day at a time by the rule everyone learns, beside its day number.
+@derive(Copy, Eq, Hash)
+struct Date {
+    day: i64  // since 1970
+    year: i64
+    month: i64
+    date: i64
+}
+
+struct Calendar { }
+
+fn days_in(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+const FIRST: i64 = -62091   // 1 January 1800
+const CYCLE: i64 = 146097   // the calendar repeats after 400 years
+
+impl verify.Model<Date, bool> for Calendar {
+    fn init(_m: Self, mut out: Vec<Date>) { out.push(Date { day: FIRST, year: 1800, month: 1, date: 1 }) }
+
+    fn actions(_m: Self, d: Date, mut out: Vec<bool>) { if d.day < FIRST + CYCLE - 1 { out.push(true) } }
+
+    fn step(_m: Self, d: Date, _a: bool) -> Option<Date> {
+        let day = d.day + 1
+        if d.date < days_in(d.year, d.month) { return .Some(Date { date: d.date + 1, day, ..d }) }
+        if d.month < 12 { return .Some(Date { day, year: d.year, month: d.month + 1, date: 1 }) }
+        .Some(Date { day, year: d.year + 1, month: 1, date: 1 })
+    }
+
+    fn check(_m: Self, d: Date, mut broken: Vec<verify.FailureId>) {
+        let want = (d.year, d.month, d.date)
+        let start = d.day * 86400
+        if civil(start) != want || civil(start + 86399) != want { broken.push(verify.FailureId.invariant("civil", .Custom("another date"))) }
+        if midnight(d.year, d.month, d.date) != start { broken.push(verify.FailureId.invariant("midnight", .Custom("another day"))) }
+    }
+}
+
+test "every day of 400 years has its own date, and the date gives the day back" {
+    let proof = verify.spec<Calendar, Date, bool>(Calendar { }).try_explore(.{ name: "calendar", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 146097
+}
+
+// ---- which bars get a label ----
+
+const LONGEST: u64 = 9
+
+/// Charts of up to nine bars, each of one of three weights.
+struct Labels { }
+
+impl verify.Model<Vec<u32>, u32> for Labels {
+    fn init(_m: Self, mut out: Vec<Vec<u32>>) { out.push([]) }
+
+    fn actions(_m: Self, bars: Vec<u32>, mut out: Vec<u32>) {
+        if bars.len() < LONGEST { for w in [10u32, 50, 70] { out.push(w) } }
+    }
+
+    fn step(_m: Self, bars: Vec<u32>, w: u32) -> Option<Vec<u32>> {
+        let more = bars.clone()
+        more.push(w)
+        .Some(more)
+    }
+
+    fn check(_m: Self, bars: Vec<u32>, mut broken: Vec<verify.FailureId>) {
+        for apart in 1i64..6 {
+            let marks = time_marks(bars, apart)
+            for i in 0..marks.len() {
+                let m = marks[i]
+                if m.weight != bars[m.index.to_u64()] { broken.push(verify.FailureId.invariant("labels", .Custom("wrong weight"))) }
+                if i > 0 && m.index - marks[i - 1].index < apart { broken.push(verify.FailureId.invariant("labels", .Custom("too close"))) }
+            }
+            // A bar goes without only when one at least as heavy stands too near.
+            for i in 0..bars.len() {
+                let excused = false
+                for m in marks { if (m.index - i.to_i64()).abs() < apart && m.weight >= bars[i] { excused = true } }
+                if !excused { broken.push(verify.FailureId.invariant("labels", .Custom("left out for nothing"))) }
+            }
+        }
+    }
+}
+
+test "labels keep their distance, and only a bar as heavy or heavier takes another's place" {
+    let proof = verify.spec<Labels, Vec<u32>, u32>(Labels { }).try_explore(.{ name: "labels", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 29524  // (3^10 - 1) / 2
+}
+
+// ---- coordinates, on random charts ----
+
+/// Any number from lo to hi, in thousandths of the way.
+fn between(mut t: std.Tape, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * t.uint_span(0, 1000).to_f64() / 1000.0 }
+
+// The library leaves out a bar whose middle is in the pane's last pixel column, so this stops one short of it.
+test "bars stand one spacing apart, and every bar on the pane is among the visible ones" (seed: u64) {
+    verify.property(seed: seed, trials: 2000) { mut t =>
+        let count = t.uint_span(1, 3000)
+        let scale = TimeScale { width: between(mut t, 50.0, 1700.0), spacing: between(mut t, 0.5, 60.0), offset: between(mut t, -20.0, 20.0), count, base: count.to_i64() - 1 }
+        let (from, to) = scale.visible()
+        let fine = true
+        for i in 0..count.to_i64() {
+            let x = scale.x(i)
+            if (scale.x(i + 1) - x - scale.spacing).abs() > 1e-6 { fine = false }
+            if x >= 0.0 && x < scale.width - 1.0 && (i < from || i > to) { fine = false }
+        }
+        fine
+    }
+}
+
+/// A price scale of any mode, either way up.
+fn any_scale(mut t: std.Tape) -> PriceScale {
+    let lo = between(mut t, 0.01, 500.0)
+    let hi = lo * between(mut t, 1.01, 4.0)
+    let mode: chart.ScaleMode = match t.uint_span(0, 3) { 0 => .Normal, 1 => .Logarithmic, 2 => .Percentage, _ => .IndexedTo100 }
+    let height = between(mut t, 80.0, 1200.0)
+    let p = PriceScale { height, top: height * 0.08, bottom: height * 0.08, mode, inverted: t.bool(), first: lo }
+    p.fit(p.logical(lo), p.logical(hi), 0.01)
+    p
+}
+
+test "a height gives the price that stands there, in every mode" (seed: u64) {
+    verify.property(seed: seed, trials: 2000) { mut t =>
+        let p = any_scale(mut t)
+        let y = between(mut t, 0.0, p.height - 1.0)
+        (p.logical_y(p.logical_at(y)) - y).abs() < 1e-4
+    }
+}
+
+test "price labels keep their distance and stay inside the scale" (seed: u64) {
+    verify.property(seed: seed, trials: 2000) { mut t =>
+        let p = any_scale(mut t)
+        let size = t.uint_span(8, 24).to_f64()
+        let marks: Vec<PriceMark> = []
+        p.marks(100.0, size, true, mut marks)
+        let fine = true
+        for i in 0..marks.len() {
+            let y = marks[i].y
+            if y < size / 2.0 || y > p.height - 1.0 - size / 2.0 { fine = false }
+            if i > 0 && (y - marks[i - 1].y).abs() < (size * 2.5).ceil() { fine = false }
+        }
+        fine
+    }
+}

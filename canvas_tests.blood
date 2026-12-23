@@ -1,0 +1,29 @@
+/// Blending, for every colour, opacity and pixel a channel can have.
+namespace chart.canvas
+
+/// One opacity of the colour drawn; the check goes through everything else.
+struct Blends { }
+
+impl verify.Model<u32, bool> for Blends {
+    fn init(_m: Self, mut out: Vec<u32>) { for a in 0..256 { out.push(a.to_u32()) } }
+    fn actions(_m: Self, _a: u32, mut _out: Vec<bool>) { }
+    fn step(_m: Self, _a: u32, _b: bool) -> Option<u32> { .None }
+
+    fn check(_m: Self, a: u32, mut broken: Vec<verify.FailureId>) {
+        for px in 0u32..256 {
+            // A premultiplied channel is never above its alpha. Neighbours at both extremes would show a carry.
+            let whole = blend(BLACK | px << 16 | 255 << 8 | px, a << 24 | a << 16 | a)
+            let kept = px * (256 - a) >> 8
+            if whole >> 24 != 255 { broken.push(verify.FailureId.invariant("blend", .Custom("no longer opaque"))) }
+            if whole & 255 != a + kept || whole >> 16 & 255 != a + kept || whole >> 8 & 255 != 255 * (256 - a) >> 8 {
+                broken.push(verify.FailureId.invariant("blend", .Custom("channels touch")))
+            }
+        }
+    }
+}
+
+test "drawing on an opaque pixel leaves it opaque and no channel spills into the next" {
+    let proof = verify.spec<Blends, u32, bool>(Blends { }).try_explore(.{ name: "blends", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 256
+}

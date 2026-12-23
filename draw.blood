@@ -10,38 +10,50 @@ pub struct Painter {
     recent: Recent
 }
 
-/// Chrome remembers the last eight outlines a canvas drew. Unless more than half were general ones, it lets a line on its
-/// own take a shorter way to its dashes, which rounds differently. Rectangles, text and circles don't count.
-@derive(Copy)
+/// Chrome keeps count of the outlines a canvas draws. After five general ones it stops looking for single lines, whose even
+/// dashes it can draw a shorter way that rounds differently, and five single lines bring that back. Rectangles, text and
+/// circles don't count.
 priv struct Recent {
-    general: u32 = 0   // one bit for each outline, the latest lowest
-    drawn: u32 = 0     // in this frame
-    asked: bool = false  // an answer depended on the frame before
+    general: u32 = 0
+    lines: u32 = 0
+    stopped: bool = false
+    frame: Vec<bool> = []  // what this frame has drawn, true for general outlines
+    asked: bool = false    // an answer mattered
 }
 
 priv fn Recent.note(mut r: Recent, general: bool) {
-    r.general = (r.general << 1 | (if general { 1 } else { 0 })) & 255
-    r.drawn += 1
+    r.frame.push(general)
+    r.count(general)
 }
 
-/// What a canvas remembers once it has drawn the same frame over and over.
-priv fn Recent.again(r: Recent) -> Recent {
-    let past: u32 = 0
-    let n = std.num.min(r.drawn, 8)
-    let bits = r.general & ((1u32 << n) - 1)
-    for _ in 0..8 { past = (past << n | bits) & 255 }
-    Recent { general: past }
-}
-
-priv fn Recent.short(mut r: Recent) -> bool {
-    if r.drawn < 8 { r.asked = true }
-    let n: u32 = 0
-    let bits = r.general
-    while bits != 0 {
-        n += bits & 1
-        bits >>= 1
+priv fn Recent.count(mut r: Recent, general: bool) {
+    if !general {
+        r.lines += 1
+        if r.lines >= 5 {
+            r.stopped = false
+            r.general = 0
+        }
+    } else if r.stopped {
+        r.lines = 0
+    } else {
+        r.general += 1
+        if r.general >= 5 {
+            r.stopped = true
+            r.lines = 0
+        }
     }
-    n <= 4
+}
+
+/// How often a page paints a new chart before it comes to rest.
+priv const FRAMES: u32 = 3
+
+/// The count when the last frame starts.
+priv fn Recent.again(r: Recent) -> Recent {
+    let out = Recent { }
+    for _ in 1..FRAMES {
+        for general in r.frame { out.count(general) }
+    }
+    out
 }
 
 pub fn Painter.new(move regular: chart.font.Font, move bold: chart.font.Font) -> Painter {
@@ -340,7 +352,7 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
     out.enter(clipped(pane, whole))
     p.recent = Recent { }
     p.draw_pane(mut out, c, l, marks)
-    if p.recent.asked && p.recent.drawn > 0 {
+    if p.recent.asked {
         // A live chart has drawn this frame before, and what it drew last then decides how this one starts.
         p.recent = p.recent.again()
         out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), WHITE)
@@ -421,13 +433,13 @@ priv fn Painter.draw_grid(mut p: Painter, mut c: chart.canvas.Canvas, l: Layout,
     let h = c.area.h.to_i64()
     if o.vert_lines.visible {
         let over = o.vert_lines.color.premultiplied()
-        for m in marks { p.straight(mut c, whole(l.time.x(m.index)), -1, h + 1, 1, true, 0.5, marks.len() == 1, o.vert_lines.style, over) }
         if marks.len() > 0 { p.recent.note(marks.len() > 1) }
+        for m in marks { p.straight(mut c, whole(l.time.x(m.index)), -1, h + 1, 1, true, 0.5, marks.len() == 1, o.vert_lines.style, over) }
     }
     if o.horz_lines.visible {
         let over = o.horz_lines.color.premultiplied()
-        for m in l.marks { p.straight(mut c, whole(m.y), -1, w + 1, 1, false, 0.5, l.marks.len() == 1, o.horz_lines.style, over) }
         if l.marks.len() > 0 { p.recent.note(l.marks.len() > 1) }
+        for m in l.marks { p.straight(mut c, whole(m.y), -1, w + 1, 1, false, 0.5, l.marks.len() == 1, o.horz_lines.style, over) }
     }
 }
 
@@ -524,8 +536,8 @@ priv fn Painter.draw_series(mut p: Painter, mut c: chart.canvas.Canvas, chart_: 
 
 priv fn Painter.level(mut p: Painter, mut c: chart.canvas.Canvas, y: i64, w: i64, width: i64, dash: chart.LineStyle, over: u32) {
     if y < 0 || y > c.area.h.to_i64() { return }
-    p.straight(mut c, y, 0, w, width, false, 0.0, true, dash, over)
     p.recent.note(false)
+    p.straight(mut c, y, 0, w, width, false, 0.0, true, dash, over)
 }
 
 priv fn draw_bars(mut c: chart.canvas.Canvas, t: chart.scale.TimeScale, p: chart.scale.PriceScale, bars: [chart.Bar], at: [i64],
@@ -780,15 +792,18 @@ priv fn Painter.piece(mut p: Painter, mut c: chart.canvas.Canvas, a: chart.path.
 
 /// Draw one run of a series' line.
 priv fn Painter.run(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, dash: chart.LineStyle, over: u32) {
-    p.ink(mut c, pts, width, dash, 0.0, pts.len() == 2, over)
     p.recent.note(pts.len() > 2)
+    p.ink(mut c, pts, width, dash, 0.0, pts.len() == 2, over)
 }
 
 /// Draw one run of a line, moved right and down by `shift` once its dashes are cut.
 priv fn Painter.ink(mut p: Painter, mut c: chart.canvas.Canvas, pts: [chart.path.Pt], width: u32, dash: chart.LineStyle, shift: f32, alone: bool, over: u32) {
     let (on, off) = pattern(dash)
     let wide = width.to_f32()
-    if alone && on > 0 && on == off && p.recent.short() && p.even_dashes(mut c, pts[0], pts[1], wide, on.to_f32() * wide, shift, over) { return }
+    if alone && on > 0 && on == off {
+        p.recent.asked = true
+        if !p.recent.stopped && p.even_dashes(mut c, pts[0], pts[1], wide, on.to_f32() * wide, shift, over) { return }
+    }
     p.path.clear()
     if width == 1 {
         let pieces: Vec<Vec<chart.path.Pt>> = []

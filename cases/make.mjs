@@ -81,6 +81,22 @@ const all = {
   'house-minutes': () => { const c = house(5, 200, {step: 300, swing: 0.002}); c.options.timeScale.timeVisible = true; c.options.timeScale.secondsVisible = false; return c },
   'house-cents': () => house(6, 150, {start: 0.0314, digits: 4, swing: 0.04, options: {priceFormat: {type: 'price', precision: 4, minMove: 0.0001}}}),
   'house-thousands': () => house(7, 180, {start: 64000}),
+  // Marks on a chart: lines between two dates, words at a bar and a price, and a box. Its top and right side are a step line,
+  // its bottom a line, and its left side one thin bar.
+  marks: () => {
+    const c = house(34, 160), d = c.series[0].data, at = d.map(b => b.time)
+    const slope = (a, b, width) => ({...line([{time: at[a], value: d[a].low}, {time: at[b], value: d[b].low}], {color: BLUE, lineWidth: width}), autoscale: false})
+    const part = d.slice(100, 141), top = Math.max(...part.map(b => b.high)), bottom = Math.min(...part.map(b => b.low))
+    const color = '#d32f2f'
+    c.series = [c.series[0], slope(12, 70, 1), slope(20, 95, 2),
+      {...line([{time: at[100], value: top}, {time: at[140], value: bottom}], {color, lineWidth: 1, lineType: 1}), autoscale: false},
+      level(at, 100, 140, bottom, color, 1),
+      {type: 'bar', options: {...quiet, upColor: color, downColor: color, thinBars: true, openVisible: false},
+        data: [{time: at[100], open: bottom, high: top, low: bottom, close: bottom}], autoscale: false}]
+    c.series[0].markers = [[30, 'atPriceTop', 'Top'], [60, 'atPriceBottom', 'LPS'], [120, 'atPriceMiddle', 'Middle']]
+      .map(([i, position, text]) => ({time: at[i], position, shape: 'circle', color: BLUE, text, size: 0, price: i === 60 ? d[i].low : d[i].high}))
+    return c
+  },
   bars: () => plain(10, 120, 'bar', {}),
   'bars-thick': () => plain(11, 60, 'bar', {thinBars: false, openVisible: false}),
   candles: () => plain(12, 100, 'candlestick', {}),

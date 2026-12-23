@@ -1,5 +1,5 @@
 /// The command: a chart in JSON in, a PNG out.
-namespace chart
+namespace chart_cli
 
 @derive(cli.Command)
 @cli.Command(name: "bloodcharts", about: "Draw charts the way Lightweight Charts 5.1.0 does, without a browser")

@@ -1,0 +1,8 @@
+/// The bloodcharts command: charts in JSON in, PNG files out.
+Package {
+    name: "chart_cli"
+    version: "0.1.0"
+    entry: "chart_cli.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [Dep { name: "chart", source: .Path { path: ".." } }, Dep { name: "image", source: .Blood }]
+}

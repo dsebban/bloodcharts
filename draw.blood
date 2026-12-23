@@ -224,12 +224,12 @@ priv fn Layout.settle(mut l: Layout, c: chart.Chart) {
     let hi = 0.0 - lo
     let above: f64 = 0.0
     let below: f64 = 0.0
-    let head: Option<(f64, i64)> = .None
+    // The library means to take the series that starts first, but compares times in a way that never holds, so the first wins.
+    let head: Option<f64> = .None
     for i in 0..c.series.len() {
         let s = c.series[i]
         let .Some(first) = first_value(s, l.at[i], view) else { continue }
-        let time = l.at[i][lower(l.at[i], view.0)]
-        if head is .Some(h) && h.1 <= time { } else { head = .Some((first, time)) }
+        if head.is_none() { head = .Some(first) }
         if !s.autoscale { continue }
         l.price.first = first
         let (from, to) = seen(l.at[i], view, false)
@@ -263,7 +263,7 @@ priv fn Layout.settle(mut l: Layout, c: chart.Chart) {
     let format: (u32, f64) = if c.series.len() > 0 { (c.series[0].precision, c.series[0].min_move) } else { (2, 0.01) }
     if lo <= hi { l.price.fit(lo, hi, 1.0 / (1.0 / format.1)) }
     let .Some(h) = head else { return }
-    l.price.first = h.0
+    l.price.first = h
     let plain = o.mode == .Normal || o.mode == .Logarithmic
     let base = if plain { chart.scale.round(1.0 / format.1) } else { 100.0 }
     l.price.marks(base, c.options.font_size.to_f64(), o.entire_text_only, mut l.marks)

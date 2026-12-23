@@ -22,6 +22,8 @@ priv fn font_at(path: str) -> chart.font.Font needs { std.sys.Fs } fails { std.s
     chart.font.Font.parse(std.sys.Fs.read(path)?)?
 }
 
+priv fn copied(c: chart.canvas.Canvas) -> image.Image { image.Image { w: c.w, h: c.h, pixels: c.px.clone() } }
+
 /// The file's name without its folder and extension.
 priv fn stem(path: str) -> str {
     let name = ""
@@ -36,10 +38,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let fonts = ask.fonts ?? "fonts"
         let painter = chart.draw.Painter.new(font_at("$fonts/roboto-regular.pack")?, font_at("$fonts/roboto-bold.pack")?)
         let encoder = chart.png.Encoder.new()
+        let picture = chart.canvas.Canvas.new()
         let worst: u8 = 0
         for path in ask.charts {
             let name = stem(path)
-            let picture = match move (try chart.read.chart_of(std.sys.Fs.read(path)?)) {
+            match move (try chart.read.chart_of(std.sys.Fs.read(path)?)) {
                 .Ok(c) => {
                     if ask.layout {
                         let l = painter.layout(c)?
@@ -48,24 +51,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                     let times: Vec<u64> = []
                     for _ in 1..ask.repeat ?? 1 {
                         let start = std.perf.now_ns()
-                        let again = painter.draw(c)?
+                        painter.draw_on(mut picture, c)?
                         times.push(std.perf.now_ns() - start)
-                        again.px.len().black_box()
+                        picture.px.len().black_box()
                     }
                     if times.len() > 0 {
                         times.sort()
                         std.sys.Stdio.write_out("$name: median ${times[times.len() / 2].to_f64() / 1e6} ms, ${times[0].to_f64() / 1e6} to ${times[times.len() - 1].to_f64() / 1e6}, ${times.len()} runs\n")?
                     }
-                    painter.draw(c)?
+                    painter.draw_on(mut picture, c)?
                 }
                 .Err(e) => return complain("$path: ${e.at} ${e.why}")
             }
-            let packed = encoder.encode(picture)
-            let drawn = image.Image { w: picture.w, h: picture.h, pixels: move picture.px }
-            std.sys.Fs.write("${ask.out}/$name.png", packed ?? image.png_encode(drawn)?)?
+            let png = match move encoder.encode(picture) {
+                .Some(file) => file
+                .None => image.png_encode(copied(picture))?
+            }
+            std.sys.Fs.write("${ask.out}/$name.png", png)?
             if ask.against is .Some(dir) {
                 let wanted = image.decode(std.sys.Fs.read("$dir/$name.png")?, image.Caps.default())?
-                let d = image.diff(wanted, drawn, image.DiffOptions.exact())?
+                let d = image.diff(wanted, copied(picture), image.DiffOptions.exact())?
                 std.sys.Stdio.write_out("$name: ${d.mismatched} of ${d.total_pixels()} pixels differ, the largest by ${d.max_delta}\n")?
                 if d.mismatched > 0 { worst = 1 }
             }

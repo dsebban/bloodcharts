@@ -64,6 +64,7 @@ pub fn scaled(px: u32, s: u32) -> u32 {
 pub fn blend(px: u32, over: u32) -> u32 { over.wrapping_add(scaled(px, 256 - (over >> 24))) }
 
 const BLACK: u32 = 0xff00_0000
+pub const WHITE: u32 = 0xffff_ffff
 
 /// Skia blends two neighbouring edge pixels by another rounding than single ones, and black by a third.
 @inline
@@ -110,9 +111,22 @@ pub struct Canvas {
 
 pub const MAX_SIDE: u32 = 16384
 
-pub fn Canvas.new(w: u32, h: u32) -> Canvas requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE {
-    let area = Area { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
-    Canvas { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8), area }
+/// A canvas with no picture yet.
+pub fn Canvas.new() -> Canvas { Canvas { w: 0, h: 0, px: [], area: Area { x: 0, y: 0, w: 0, h: 0 } } }
+
+/// Start a new picture of this size in one colour, in the memory of the last one when the size is the same.
+pub fn Canvas.restart(mut c: Canvas, w: u32, h: u32, over: u32)
+    requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && over >> 24 == 255 {
+    let pixels = w.to_u64() * h.to_u64()
+    if c.px.len() == pixels * 4 {
+        run(mut c.px, 0, pixels, over)
+    } else {
+        c.px = Vec.filled(pixels * 4, 255u8)
+        if over != WHITE { run(mut c.px, 0, pixels, over) }
+    }
+    c.w = w
+    c.h = h
+    c.area = Area { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
 }
 
 /// Draw in this area from now on. It must lie on the canvas.
@@ -137,6 +151,10 @@ pub fn Canvas.rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, over: u32) {
     let n = (right - left).to_u64()
     let stride = c.w.to_u64() * 4
     let at = c.at(left.to_i32(), top.to_i32())
+    if n == 1 {
+        column(mut c.px, at, (bottom - top).to_u64(), stride, over)
+        return
+    }
     for _ in top..bottom {
         run(mut c.px, at, n, over)
         at += stride
@@ -158,11 +176,45 @@ priv fn run(mut px: [u8], at: u64, n: u64, over: u32) {
             i += 4
         }
     } else {
+        let v = std.simd.u32x8.splat(over)
+        let keep = std.simd.u32x8.splat(256 - (over >> 24))
+        let odd = std.simd.u32x8.splat(ODD)
+        while i + 32 <= end {
+            let was = std.simd.u32x8.load(px, i)
+            let red_blue = (((was & odd) * keep) >> 8) & odd
+            let green_alpha = (((was >> 8) & odd) * keep) & ~odd
+            (v + (red_blue | green_alpha)).store(mut px, i)
+            i += 32
+        }
         while i < end {
             std.bytes.store_u32_le_slice(mut px, i, blend(std.bytes.load_u32_le(px, i), over))
             i += 4
         }
     }
+}
+
+/// `n` pixels of one colour below each other, the first at byte `at`.
+priv fn column(mut px: [u8], at: u64, n: u64, stride: u64, over: u32) {
+    let i = at
+    if over >> 24 == 255 {
+        for _ in 0..n {
+            std.bytes.store_u32_le_slice(mut px, i, over)
+            i = i.wrapping_add(stride)
+        }
+    } else {
+        for _ in 0..n {
+            std.bytes.store_u32_le_slice(mut px, i, blend(std.bytes.load_u32_le(px, i), over))
+            i = i.wrapping_add(stride)
+        }
+    }
+}
+
+/// Pixels below each other under the same coverage. The caller has clipped them to the area.
+pub fn Canvas.cover_column(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover: u8) {
+    if cover == 0 || n <= 0 { return }
+    let at = c.at(x, y)
+    let stride = c.w.to_u64() * 4
+    column(mut c.px, at, n.to_u64(), stride, if cover == 255 { over } else { scaled(over, cover.to_u32() + 1) })
 }
 
 /// One row of pixels under the same coverage. The caller has clipped them to the area.

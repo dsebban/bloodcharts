@@ -352,12 +352,21 @@ pub fn Painter.layout(mut p: Painter, c: chart.Chart) -> Layout fails { Unfit } 
 
 /// Draw the chart. The picture is opaque unless the background isn't.
 pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails { Unfit } {
+    let out = chart.canvas.Canvas.new()
+    p.draw_on(mut out, c)?
+    out
+}
+
+/// Draw the chart on a canvas, over whatever it held. Drawing many charts of one size on one canvas saves making the memory anew.
+pub fn Painter.draw_on(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart) fails { Unfit } {
     let l = p.layout(c)?
-    let out = chart.canvas.Canvas.new(c.width, c.height)
     let o = c.options
+    let back = o.background.premultiplied()
+    let plain = back >> 24 == 255 && l.width == c.width && l.height == c.height
+    out.restart(c.width, c.height, if plain { back } else { chart.canvas.WHITE })
     out.enter(chart.canvas.Area { x: 0, y: 0, w: l.width.to_i32(), h: l.height.to_i32() })
     let whole = out.area
-    out.rect(0, 0, l.width.to_i64(), l.height.to_i64(), o.background.premultiplied())
+    if !plain { out.rect(0, 0, l.width.to_i64(), l.height.to_i64(), back) }
     let pane = l.pane()
     let marks = l.time_marks(o)
     out.enter(clipped(pane, whole))
@@ -366,8 +375,8 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
     if p.recent.asked {
         // A live chart has drawn this frame before, and what it drew last then decides how this one starts.
         p.recent = p.recent.again(l.frames)
-        out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), WHITE)
-        out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), o.background.premultiplied())
+        if back >> 24 < 255 { out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), chart.canvas.WHITE) }
+        out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), back)
         p.draw_pane(mut out, c, l, marks)
     }
     if l.axis > 0 {
@@ -384,10 +393,7 @@ pub fn Painter.draw(mut p: Painter, c: chart.Chart) -> chart.canvas.Canvas fails
         }
     }
     out.enter(whole)
-    out
 }
-
-const WHITE: u32 = 0xffff_ffff
 
 priv fn Painter.draw_pane(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Chart, l: Layout, marks: [chart.scale.TimeMark]) {
     p.draw_grid(mut out, l, marks, c.options)

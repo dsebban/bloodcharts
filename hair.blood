@@ -182,7 +182,7 @@ priv fn Hair.step(h: Hair, mut c: chart.canvas.Canvas, i: i64, n: i64, at: i64, 
 priv fn Hair.run(h: Hair, mut c: chart.canvas.Canvas, side: i64, i: i64, n: i64, a: u8) {
     if a == 0 || h.cut && (side < h.low || side >= h.high) { return }
     if h.steep {
-        for y in i..i + n { c.cover_run(side.to_i32(), y.to_i32(), 1, h.over, a) }
+        c.cover_column(side.to_i32(), i.to_i32(), n.to_i32(), h.over, a)
     } else {
         c.cover_run(i.to_i32(), side.to_i32(), n.to_i32(), h.over, a)
     }

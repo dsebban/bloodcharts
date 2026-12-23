@@ -9,7 +9,7 @@ Curved lines, areas, baselines, a left scale and several panes aren't there yet.
 ## Use it in your project
 
 ```sh
-blood pkg add github:dsebban/bloodcharts@COMMIT
+blood pkg add github:dsebban/bloodcharts@COMMIT --name chart
 ```
 
 The package is called `chart` and needs no permissions: you read the two files in `fonts/` and write the picture yourself.
@@ -17,7 +17,8 @@ The package is called `chart` and needs no permissions: you read the two files i
 ```blood
 let painter = chart.draw.Painter.new(chart.font.Font.parse(regular)?, chart.font.Font.parse(bold)?)
 let picture = painter.draw(my_chart)?                       // my_chart is a chart.Chart; see model.blood
-let png = chart.png.Encoder.new().encode(picture)           // .None when the background is see-through
+let encoder = chart.png.Encoder.new()
+let png = encoder.encode(picture)                           // .None when the background is see-through
 ```
 
 Keep the painter and the encoder for the next chart.

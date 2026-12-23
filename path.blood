@@ -348,6 +348,25 @@ pub fn dashes(line: [Pt], on: f32, off: f32) -> Vec<Vec<Pt>> {
     out
 }
 
+/// Outline the dashes of one straight line. Skia has a way of its own for these.
+pub fn dash_bars(mut out: Path, a: Pt, b: Pt, width: f32, on: f32, off: f32) {
+    let long = span(a, b)
+    if long == 0.0 { return }
+    let k: f32 = 1.0 / long
+    let way = Pt { x: (b.x - a.x) * k, y: (b.y - a.y) * k }
+    let side = Pt { x: way.y * (width / 2.0), y: (0.0 - way.x) * (width / 2.0) }
+    let at: f64 = 0.0
+    while at < long.to_f64() {
+        let from = a.plus(way.times(at.to_f32()))
+        let to = a.plus(way.times(no_further((at + on.to_f64()).to_f32(), long)))
+        out.move_to(from.plus(side))
+        out.line_to(to.plus(side))
+        out.line_to(to.minus(side))
+        out.line_to(from.minus(side))
+        at += on.to_f64() + off.to_f64()
+    }
+}
+
 @inline
 priv fn no_further(v: f32, end: f32) -> f32 { if v > end { end } else { v } }
 

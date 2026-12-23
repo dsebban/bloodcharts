@@ -9,8 +9,18 @@ const LONGEST: i64 = 511 * 64
 priv struct Hair {
     steep: bool
     level: bool
-    cut: bool   // some of it may lie off the canvas's area
+    cut: bool   // some of it may lie outside `low` to `high`, counted across its steps
+    low: i64
+    high: i64
     over: u32
+}
+
+@derive(Copy)
+priv struct Clip {
+    left: i64
+    top: i64
+    right: i64
+    bottom: i64
 }
 
 /// Draw the open line through these points, each stretch on its own.
@@ -33,7 +43,7 @@ pub fn draw(mut c: chart.canvas.Canvas, line: [chart.path.Pt], over: u32) {
     for i in 1..line.len() {
         let a = line[i - 1]
         let b = line[i]
-        let cut = false
+        let clip: Option<Clip> = .None
         if !inside {
             let .Some(kept) = shorten(a, b, w + 1.0, h + 1.0) else { continue }
             a = kept.0
@@ -46,9 +56,15 @@ pub fn draw(mut c: chart.canvas.Canvas, line: [chart.path.Pt], over: u32) {
         if !inside {
             let box = (std.num.min(ax, bx) >> 6, std.num.min(ay, by) >> 6, std.num.max(ax, bx) + 63 >> 6, std.num.max(ay, by) + 63 >> 6)
             if box.0 > c.area.w.to_i64() || box.1 > c.area.h.to_i64() || box.2 < 0 || box.3 < 0 { continue }
-            cut = box.0 < 1 || box.1 < 1 || box.2 + 1 > c.area.w.to_i64() || box.3 + 1 > c.area.h.to_i64()
+            if box.0 < 1 || box.1 < 1 || box.2 + 1 > c.area.w.to_i64() || box.3 + 1 > c.area.h.to_i64() {
+                // Skia clips to where the area and the line's own box meet.
+                clip = .Some(Clip {
+                    left: std.num.max(box.0 - 1, 0), top: std.num.max(box.1 - 1, 0)
+                    right: std.num.min(box.2 + 1, c.area.w.to_i64()), bottom: std.num.min(box.3 + 1, c.area.h.to_i64())
+                })
+            }
         }
-        stretch(mut c, ax, ay, bx, by, cut, over)
+        stretch(mut c, ax, ay, bx, by, clip, over)
     }
 }
 
@@ -70,12 +86,12 @@ priv fn shorten(a: chart.path.Pt, b: chart.path.Pt, right: f32, bottom: f32) -> 
 }
 
 /// One straight stretch, in 64ths of a pixel.
-priv fn stretch(mut c: chart.canvas.Canvas, ax: i64, ay: i64, bx: i64, by: i64, cut: bool, over: u32) {
+priv fn stretch(mut c: chart.canvas.Canvas, ax: i64, ay: i64, bx: i64, by: i64, clip: Option<Clip>, over: u32) {
     if (bx - ax).abs() > LONGEST || (by - ay).abs() > LONGEST {
         let hx = (ax >> 1) + (bx >> 1)
         let hy = (ay >> 1) + (by >> 1)
-        stretch(mut c, ax, ay, hx, hy, cut, over)
-        stretch(mut c, hx, hy, bx, by, cut, over)
+        stretch(mut c, ax, ay, hx, hy, clip, over)
+        stretch(mut c, hx, hy, bx, by, clip, over)
         return
     }
     let steep = (bx - ax).abs() <= (by - ay).abs()
@@ -86,7 +102,7 @@ priv fn stretch(mut c: chart.canvas.Canvas, ax: i64, ay: i64, bx: i64, by: i64, 
         std.mem.swap(mut b0, mut b1)
     }
     if a0 == a1 { return }
-    let hair = Hair { steep, level: b0 == b1, cut, over }
+    let hair = Hair { steep, level: b0 == b1, cut: false, low: 0, high: 0, over }
     let from = a0 >> 6
     let to = a1 + 63 >> 6
     let slope: i64 = 0
@@ -101,14 +117,14 @@ priv fn stretch(mut c: chart.canvas.Canvas, ax: i64, ay: i64, bx: i64, by: i64, 
         first = a1 - a0
         last = 0
     }
-    if cut {
-        let long = (if steep { c.area.h } else { c.area.w }).to_i64()
-        if from >= long || to <= 0 { return }
-        if from < 0 {
-            at += slope * (0 - from)
-            from = 0
+    if clip is .Some(k) {
+        let (start, long) = if steep { (k.top, k.bottom) } else { (k.left, k.right) }
+        if from >= long || to <= start { return }
+        if from < start {
+            at += slope * (start - from)
+            from = start
             first = 64
-            if to == 1 {
+            if to - from == 1 {
                 first = (a1 - 1 & 63) + 1
                 last = 0
             }
@@ -118,12 +134,14 @@ priv fn stretch(mut c: chart.canvas.Canvas, ax: i64, ay: i64, bx: i64, by: i64, 
             last = 0
         }
         if from == to { return }
-        let wide = (if steep { c.area.w } else { c.area.h }).to_i64()
+        let (low, high) = if steep { (k.left, k.right) } else { (k.top, k.bottom) }
         let end = at + (to - from - 1) * slope
-        let low = (std.num.min(at, end) - 32768 >> 16) - 1
-        let high = chart.edge.ceil(std.num.max(at, end) + 32768) + 1
-        if low >= wide || high <= 0 { return }
-        hair.cut = low < 0 || high > wide
+        let least = (std.num.min(at, end) - 32768 >> 16) - 1
+        let most = chart.edge.ceil(std.num.max(at, end) + 32768) + 1
+        if least >= high || most <= low { return }
+        hair.cut = least < low || most > high
+        hair.low = low
+        hair.high = high
     }
     hair.step(mut c, from, 1, at, first)
     at += slope
@@ -162,7 +180,7 @@ priv fn Hair.step(h: Hair, mut c: chart.canvas.Canvas, i: i64, n: i64, at: i64, 
 }
 
 priv fn Hair.run(h: Hair, mut c: chart.canvas.Canvas, side: i64, i: i64, n: i64, a: u8) {
-    if a == 0 || h.cut && (side < 0 || side >= (if h.steep { c.area.w } else { c.area.h }).to_i64()) { return }
+    if a == 0 || h.cut && (side < h.low || side >= h.high) { return }
     if h.steep {
         for y in i..i + n { c.cover_run(side.to_i32(), y.to_i32(), 1, h.over, a) }
     } else {

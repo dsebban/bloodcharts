@@ -36,7 +36,7 @@ pub fn Encoder.encode(mut e: Encoder, c: chart.canvas.Canvas) -> Option<Vec<u8>>
     e.distances = [0; 30]
     e.a = 1
     e.b = 0
-    if !e.scan(c.px, c.w.to_u64(), c.h.to_u64()) { return .None }
+    if !e.scan(c) { return .None }
     let out: Vec<u8> = Vec.with_capacity(e.tokens.len() * 2 + 512)
     out.push_bytes(b"\x89PNG\r\n\x1a\n")
     let head = [0u8; 13]
@@ -115,8 +115,35 @@ priv fn same_as_above(px: [u8], at: u64, end: u64, row: u64) -> u64 {
     (i - at) / 4
 }
 
+/// How many pixels from byte `at` on, up to `end`, change by `d`.
+@inline
+priv fn same_change(px: [u8], at: u64, end: u64, row: u64, d: u32) -> u64 {
+    let i = at
+    // Most are short.
+    while i < end && i < at + 16 {
+        if change(px, i, row) != d { return (i - at) / 4 }
+        i += 4
+    }
+    if at >= row {
+        // Above an opaque pixel, an equal alpha is an opaque one.
+        let eight = [0u8; 32]
+        std.simd.u32x8.splat(d).store(mut eight, 0)
+        let by = std.simd.u8x32.load(eight, 0)
+        while i + 32 <= end {
+            let same = (std.simd.u8x32.load(px, i).wrapping_sub(std.simd.u8x32.load(px, i - row)) == by).bitmask()
+            if same != 0xffff_ffff { return (i - at + (~same).trailing_zeros().to_u64()) / 4 }
+            i += 32
+        }
+    }
+    while i < end && change(px, i, row) == d { i += 4 }
+    (i - at) / 4
+}
+
 /// False when a pixel isn't opaque. Pixels equal to the ones above need no look of their own.
-priv fn Encoder.scan(mut e: Encoder, px: [u8], w: u64, h: u64) -> bool {
+priv fn Encoder.scan(mut e: Encoder, c: chart.canvas.Canvas) -> bool {
+    let px: [u8] = c.px
+    let w = c.w.to_u64()
+    let h = c.h.to_u64()
     let row = w * 4
     let stride = w * PIXEL + 1
     for y in 0..h {
@@ -124,14 +151,30 @@ priv fn Encoder.scan(mut e: Encoder, px: [u8], w: u64, h: u64) -> bool {
         e.literal(UP)
         e.a = (e.a + UP.to_u64()) % 65521
         e.b = (e.b + e.a) % 65521
+        let (changed, shift) = c.changed(y)
         let last = NOTHING  // the change before this one in the row
         let x: u64 = 0
         while x < w {
             let run: u64 = 0
             if last == 0 && y > 0 {
-                run = same_as_above(px, start + x * 4, start + row, row)
+                // Go from one block that may have changed to the next, until one has.
+                let to = x
+                while to < w {
+                    let block = to >> shift
+                    let ahead = changed >> block << block
+                    if ahead == 0 {
+                        to = w
+                        break
+                    }
+                    let next = ahead.trailing_zeros()
+                    to = std.num.max(to, next << shift)
+                    let end = std.num.min(next + 1 << shift, w)
+                    to += same_as_above(px, start + to * 4, start + end * 4, row)
+                    if to < end { break }
+                }
+                run = to - x
             } else if last != NOTHING {
-                while x + run < w && change(px, start + (x + run) * 4, row) == last { run += 1 }
+                run = same_change(px, start + x * 4, start + row, row, last)
             }
             if run > 0 {
                 e.sum(last, run)

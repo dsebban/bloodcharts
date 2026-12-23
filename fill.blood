@@ -54,19 +54,27 @@ priv fn Pen.flush(mut p: Pen, mut c: chart.canvas.Canvas) {
     if p.from < p.to {
         let y = p.y.to_i32()
         let x = p.from
+        let blocks: u64 = 0
         while x < p.to {
             let a = p.cover[x.to_u64()]
             let shown: u8 = if a > 247 { 255 } else if a < 8 { 0 } else { a }
             // Along a slope most pixels differ from the next.
             if x + 1 == p.to || p.cover[x.to_u64() + 1] != a {
-                c.cover_one((p.left + x).to_i32(), y, p.over, shown)
+                if shown != 0 {
+                    blocks |= c.blocks_at((p.left + x).to_i32(), 1)
+                    c.put_one((p.left + x).to_i32(), y, p.over, shown)
+                }
                 x += 1
                 continue
             }
             let end = x + same_from(p.cover, x.to_u64(), p.to.to_u64(), a).to_i64()
-            if shown != 0 { c.cover_run((p.left + x).to_i32(), y, (end - x).to_i32(), p.over, shown) }
+            if shown != 0 {
+                blocks |= c.blocks_at((p.left + x).to_i32(), (end - x).to_i32())
+                c.put_run((p.left + x).to_i32(), y, (end - x).to_i32(), p.over, shown)
+            }
             x = end
         }
+        if blocks != 0 { c.note_blocks(y, blocks) }
         clear(mut p.cover, p.from.to_u64(), p.to.to_u64())
     }
     p.from = MAX_X

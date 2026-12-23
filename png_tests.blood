@@ -102,3 +102,24 @@ test "every small picture in two colours reads back pixel for pixel" {
     proof.assert_proved()
     assert proof is .Proved { stats: .Graph { states, .. } } && states == 4096
 }
+
+test "scribbled pictures read back pixel for pixel, and so do pixels written by hand" {
+    let c = chart.canvas.Canvas.new()
+    let e = Encoder.new()
+    let dice: u64 = 7
+    for (w, h) in [(300u32, 40u32), (1000, 60), (90, 200)] {
+        for strokes in [2u64, 30, 300] {
+            c.restart(w, h, chart.canvas.WHITE)
+            chart.canvas.scribble(mut c, mut dice, strokes)
+            // Even rows of a colour of their own, long and short.
+            c.rect(5, 9, (w - 40).to_i64(), 1, 0xff33_4455)
+            c.rect(5, 12, 21, 1, 0xff33_4455)
+            let back = image.decode(e.encode(c) ?? [], image.Caps.default())?
+            assert back.pixels == c.px
+            c.px[(w * 3 + 11).to_u64() * 4] = 1
+            c.touched()
+            let again = image.decode(e.encode(c) ?? [], image.Caps.default())?
+            assert again.pixels == c.px
+        }
+    }
+}

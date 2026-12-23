@@ -17,6 +17,12 @@ const mistakes = [
   ['scale.blood', '(y - was).abs() >= apart', '(y - was).abs() >= 0.0', 'price labels keep their distance'],
   ['scale.blood', 'y >= margin && y <=', 'y <=', 'price labels keep their distance'],
   ['canvas.blood', 'over.wrapping_add(scaled(px, 256 - (over >> 24)))', 'over.wrapping_add(scaled(px, 255 - (over >> 24)))', 'drawing on an opaque pixel'],
+  ['canvas.blood', 'let last = right - 1 >> shift', 'let last = right >> shift', 'a stretch of pixels notes'],
+  ['canvas.blood', '    c.changes[y + rows] |= b\n', '', 'noted as drawn is ground'],
+  ['canvas.blood', '    c.changes[row + 1] |= b\n', '', 'noted as drawn is ground'],
+  ['canvas.blood', 'let to = std.num.min(first + many << c.shift, w)', 'let to = std.num.min(first + many - 1 << c.shift, w)', 'noted as drawn is ground'],
+  ['png.blood', 'changed >> block << block', 'changed >> block + 1 << block + 1', 'scribbled pictures'],
+  ['png.blood', 'if same != 0xffff_ffff { return (i - at + (~same)', 'if false { return (i - at + (~same)', 'scribbled pictures'],
   ['png.blood', 'k - 2, v & (1 << k - 2) - 1)', 'k - 2, v & (1 << k - 3) - 1)', 'every length and distance'],
   ['png.blood', '(2 * k + (v >> k - 1 & 1)', '(2 * k', 'every length and distance'],
   // This one was real: with all the leaves used up it joined one node twice.

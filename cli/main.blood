@@ -116,7 +116,7 @@ priv fn some_charts(ask: Ask, fonts: Fonts, sources: [Source], lines: [u8], from
     }
     for i in from..to {
         let r = Report { source: label(sources[i]) }
-        try { one_chart(ask, sources[i], lines, mut kit, mut r)? } catch {
+        try { one_chart(ask, i, sources[i], lines, mut kit, mut r)? } catch {
             std.sys.IoError { kind, path } => r.trouble = .Some(Trouble { code: "file", at: path.clone(), why: std.text.show(kind) })
             chart.read.Wrong { at, why } => r.trouble = .Some(Trouble { code: "input", at: at.clone(), why: why.clone() })
             chart.draw.Unfit.Size => r.trouble = .Some(Trouble { code: "size", at: "width", why: "a chart must be 2 to 16384 pixels wide and high" })
@@ -140,7 +140,7 @@ priv fn label(s: Source) -> str {
     }
 }
 
-priv fn one_chart(ask: Ask, source: Source, lines: [u8], mut kit: Kit, mut r: Report)
+priv fn one_chart(ask: Ask, number: u64, source: Source, lines: [u8], mut kit: Kit, mut r: Report)
     needs { std.sys.Fs } fails { std.sys.IoError, chart.read.Wrong, chart.draw.Unfit, image.Error } {
     let read = match source {
         .File(path) => chart.read.named_chart_of(std.sys.Fs.read(path)?)?
@@ -176,13 +176,33 @@ priv fn one_chart(ask: Ask, source: Source, lines: [u8], mut kit: Kit, mut r: Re
             .None => image.png_encode(copied(kit.canvas))?
         }
         let path = "${ask.out}/${r.name}.png"
-        std.sys.Fs.write(path, png)?
+        save(path, "${ask.out}/.${r.name}.$number.part", png)?
         r.picture = path
     }
     if ask.against is .Some(dir) {
         let wanted = image.decode(std.sys.Fs.read("$dir/${r.name}.png")?, image.Caps.default())?
         let d = image.diff(wanted, copied(kit.canvas), image.DiffOptions.exact())?
         r.compared = .Some(Compared { differ: d.mismatched, total: d.total_pixels(), largest: d.max_delta.to_u64() })
+    }
+}
+
+/// Put a whole file in place, or none. `Fs.write` would also wait until the disk has it, which takes longer than the picture did.
+priv fn save(path: str, part: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        try { std.sys.Fs.write_all(fd, bytes)? } catch {
+            e => {
+                std.sys.Fs.close(move fd)?
+                fail e
+            }
+        }
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(part, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            try { std.sys.Fs.remove(part)? } catch { _ => { } }
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
     }
 }
 

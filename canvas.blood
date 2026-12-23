@@ -102,32 +102,127 @@ pub fn Area.within(a: Area, w: u32, h: u32) -> bool {
         && a.x.to_i64() + a.w.to_i64() <= w.to_i64() && a.y.to_i64() + a.h.to_i64() <= h.to_i64()
 }
 
+/// Each row is cut into at most 64 blocks of equal width, a bit for each. The canvas keeps note of what was drawn where, so that
+/// neither clearing it nor writing it to a file has to look at every pixel.
 pub struct Canvas {
     pub w: u32
     pub h: u32
-    pub px: Vec<u8>  // red, green, blue, alpha; rows from the top
+    pub px: Vec<u8>  // red, green, blue, alpha; rows from the top. Read them freely; after writing any yourself, call `touched`
     pub area: Area
+    ground: u32        // the colour of every block that isn't drawn
+    shift: u32         // a block is 1 << shift pixels wide
+    drawn: Vec<u64>    // by row: the blocks something was drawn in
+    changes: Vec<u64>  // by row: the blocks that may differ from the row above. One more row than the picture has
 }
 
 pub const MAX_SIDE: u32 = 16384
 
 /// A canvas with no picture yet.
-pub fn Canvas.new() -> Canvas { Canvas { w: 0, h: 0, px: [], area: Area { x: 0, y: 0, w: 0, h: 0 } } }
+pub fn Canvas.new() -> Canvas { 
+    Canvas { w: 0, h: 0, px: [], area: Area { x: 0, y: 0, w: 0, h: 0 }, ground: 0, shift: 0, drawn: [], changes: [] }
+}
+
+/// How wide a block is, as a power of two, for a picture of this width.
+priv fn block_shift(w: u32) -> u32 {
+    let shift: u32 = 0
+    while w - 1 >> shift > 63 { shift += 1 }
+    shift
+}
+
+/// The blocks that the pixels from `left` up to `right` lie in.
+@inline
+fn blocks(left: u64, right: u64, shift: u32) -> u64 {
+    let first = left >> shift
+    let last = right - 1 >> shift
+    ~0u64 << first & ~0u64 >> 63 - last
+}
 
 /// Start a new picture of this size in one colour, in the memory of the last one when the size is the same.
 pub fn Canvas.restart(mut c: Canvas, w: u32, h: u32, over: u32)
     requires w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && over >> 24 == 255 {
     let pixels = w.to_u64() * h.to_u64()
-    if c.px.len() == pixels * 4 {
-        run(mut c.px, 0, pixels, over)
+    if c.w == w && c.h == h && c.ground == over {
+        c.clear()
     } else {
-        c.px = Vec.filled(pixels * 4, 255u8)
-        if over != WHITE { run(mut c.px, 0, pixels, over) }
+        if c.px.len() == pixels * 4 {
+            run(mut c.px, 0, pixels, over)
+        } else {
+            c.px = Vec.filled(pixels * 4, 255u8)
+            if over != WHITE { run(mut c.px, 0, pixels, over) }
+        }
+        c.drawn = Vec.filled(h.to_u64(), 0u64)
+        c.changes = Vec.filled(h.to_u64() + 1, 0u64)
+        c.shift = block_shift(w)
+        c.ground = over
     }
     c.w = w
     c.h = h
     c.area = Area { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
 }
+
+/// Put the ground back wherever something was drawn.
+priv fn Canvas.clear(mut c: Canvas) {
+    let w = c.w.to_u64()
+    for y in 0..c.h.to_u64() {
+        let left = c.drawn[y]
+        if left == 0 { continue }
+        c.drawn[y] = 0
+        while left != 0 {
+            let first = left.trailing_zeros()
+            let many = (~(left >> first)).trailing_zeros()
+            let from = first << c.shift
+            let to = std.num.min(first + many << c.shift, w)
+            run(mut c.px, (y * w + from) * 4, to - from, c.ground)
+            left = if first + many > 63 { 0 } else { left >> first + many << first + many }
+        }
+    }
+    for v in mut c.changes { v = 0 }
+}
+
+/// Say that any pixel may have changed.
+pub fn Canvas.touched(mut c: Canvas) {
+    if c.w == 0 { return }
+    let all = blocks(0, c.w.to_u64(), c.shift)
+    for v in mut c.drawn { v = all }
+    for v in mut c.changes { v = all }
+}
+
+/// Note that the same was done to every one of `rows` rows from `y` on, between two pixels of the picture. Rows that were equal
+/// before stay equal, so only the first of them and the one after the last can come to differ from the row above.
+@inline
+priv fn Canvas.note(mut c: Canvas, left: u64, right: u64, y: u64, rows: u64) {
+    let b = blocks(left, right, c.shift)
+    c.changes[y] |= b
+    c.changes[y + rows] |= b
+    for i in y..y + rows { c.drawn[i] |= b }
+}
+
+/// `note` for one row, from a place in the area.
+@inline
+priv fn Canvas.note_row(mut c: Canvas, x: i32, y: i32, n: i32) {
+    let left = (c.area.x + x).to_u64()
+    c.note(left, left + n.to_u64(), (c.area.y + y).to_u64(), 1)
+}
+
+/// The blocks that some pixels of the area's rows lie in, for `note_blocks`.
+@inline(always)
+fn Canvas.blocks_at(c: Canvas, x: i32, n: i32) -> u64 {
+    let left = (c.area.x + x).to_u64()
+    blocks(left, left + n.to_u64(), c.shift)
+}
+
+/// Note that something was drawn in these blocks of one row of the area.
+@inline
+fn Canvas.note_blocks(mut c: Canvas, y: i32, b: u64) {
+    let row = (c.area.y + y).to_u64()
+    c.changes[row] |= b
+    c.changes[row + 1] |= b
+    c.drawn[row] |= b
+}
+
+/// The blocks of a row in which it may differ from the row above, and how wide a block is, as a power of two.
+@inline
+fn Canvas.changed(c: Canvas, y: u64) -> (u64, u32) { (c.changes[y], c.shift) }
 
 /// Draw in this area from now on. It must lie on the canvas.
 pub fn Canvas.enter(mut c: Canvas, area: Area)
@@ -151,6 +246,8 @@ pub fn Canvas.rect(mut c: Canvas, x: i64, y: i64, w: i64, h: i64, over: u32) {
     let n = (right - left).to_u64()
     let stride = c.w.to_u64() * 4
     let at = c.at(left.to_i32(), top.to_i32())
+    let x0 = c.area.x.to_u64() + left.to_u64()
+    c.note(x0, x0 + n, c.area.y.to_u64() + top.to_u64(), (bottom - top).to_u64())
     if n == 1 {
         column(mut c.px, at, (bottom - top).to_u64(), stride, over)
         return
@@ -214,12 +311,21 @@ pub fn Canvas.cover_column(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cov
     if cover == 0 || n <= 0 { return }
     let at = c.at(x, y)
     let stride = c.w.to_u64() * 4
+    let x0 = (c.area.x + x).to_u64()
+    c.note(x0, x0 + 1, (c.area.y + y).to_u64(), n.to_u64())
     column(mut c.px, at, n.to_u64(), stride, if cover == 255 { over } else { scaled(over, cover.to_u32() + 1) })
 }
 
 /// One row of pixels under the same coverage. The caller has clipped them to the area.
 pub fn Canvas.cover_run(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover: u8) {
     if cover == 0 || n <= 0 { return }
+    c.note_row(x, y, n)
+    c.put_run(x, y, n, over, cover)
+}
+
+/// `cover_run` that leaves the note to the caller.
+@inline
+fn Canvas.put_run(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover: u8) {
     let at = c.at(x, y)
     run(mut c.px, at, n.to_u64(), if cover == 255 { over } else { scaled(over, cover.to_u32() + 1) })
 }
@@ -228,6 +334,13 @@ pub fn Canvas.cover_run(mut c: Canvas, x: i32, y: i32, n: i32, over: u32, cover:
 @inline
 pub fn Canvas.cover_one(mut c: Canvas, x: i32, y: i32, over: u32, cover: u8) {
     if cover == 0 { return }
+    c.note_row(x, y, 1)
+    c.put_one(x, y, over, cover)
+}
+
+/// `cover_one` that leaves the note to the caller.
+@inline(always)
+fn Canvas.put_one(mut c: Canvas, x: i32, y: i32, over: u32, cover: u8) {
     let at = c.at(x, y)
     let was = std.bytes.load_u32_le(c.px, at)
     std.bytes.store_u32_le_slice(mut c.px, at, blend(was, scaled(over, cover.to_u32() + 1)))
@@ -237,6 +350,8 @@ pub fn Canvas.cover_one(mut c: Canvas, x: i32, y: i32, over: u32, cover: u8) {
 pub fn Canvas.cover_pair(mut c: Canvas, x: i32, y: i32, down: bool, over: u32, first: u8, second: u8) {
     let at = c.at(x, y)
     let next = at + (if down { c.w.to_u64() * 4 } else { 4 })
+    c.note_row(x, y, if down { 1 } else { 2 })
+    if down { c.note_row(x, y + 1, 1) }
     let a = blend_pair(std.bytes.load_u32_le(c.px, at), over, first)
     let b = blend_pair(std.bytes.load_u32_le(c.px, next), over, second)
     std.bytes.store_u32_le_slice(mut c.px, at, a)
@@ -254,6 +369,7 @@ pub fn Canvas.mask(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, cover: [u8], o
     for row in top..bottom {
         let from = row.to_u64() * w.to_u64()
         let at = c.at(x + left, y + row)
+        c.note_row(x + left, y + row, right - left)
         for col in left..right {
             let m = cover[from + col.to_u64()]
             if m != 0 {

@@ -410,8 +410,13 @@ priv fn Painter.paint(mut p: Painter, mut out: chart.canvas.Canvas, c: chart.Cha
     if p.recent.asked {
         // A live chart has drawn this frame before, and what it drew last then decides how this one starts.
         p.recent = p.recent.again(l.frames)
-        if back >> 24 < 255 { out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), chart.canvas.WHITE) }
-        out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), back)
+        if plain {
+            out.restart(c.width, c.height, back)
+            out.enter(clipped(pane, whole))
+        } else {
+            if back >> 24 < 255 { out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), chart.canvas.WHITE) }
+            out.rect(0, 0, pane.w.to_i64(), pane.h.to_i64(), back)
+        }
         p.draw_pane(mut out, c, l, marks)
     }
     if l.axis > 0 {

@@ -27,3 +27,88 @@ test "drawing on an opaque pixel leaves it opaque and no channel spills into the
     proof.assert_proved()
     assert proof is .Proved { stats: .Graph { states, .. } } && states == 256
 }
+
+/// Two pixels, and how wide a block is, as a power of two.
+@derive(Copy, Eq, Hash)
+struct Stretch {
+    left: u64
+    right: u64
+    shift: u32
+}
+
+struct Stretches { }
+
+impl verify.Model<Stretch, bool> for Stretches {
+    fn init(_m: Self, mut out: Vec<Stretch>) {
+        for shift in 0u32..2 {
+            for right in 1..(64u64 << shift) + 1 { for left in 0..right { out.push(Stretch { left, right, shift }) } }
+        }
+    }
+    fn actions(_m: Self, _s: Stretch, mut _out: Vec<bool>) { }
+    fn step(_m: Self, _s: Stretch, _b: bool) -> Option<Stretch> { .None }
+
+    fn check(_m: Self, s: Stretch, mut broken: Vec<verify.FailureId>) {
+        let wanted: u64 = 0
+        for x in s.left..s.right { wanted |= 1u64 << (x >> s.shift) }
+        if blocks(s.left, s.right, s.shift) != wanted { broken.push(verify.FailureId.invariant("blocks", .Custom("not the ones its pixels lie in"))) }
+    }
+}
+
+test "a stretch of pixels notes the blocks it touches and no others" {
+    let proof = verify.spec<Stretches, Stretch, bool>(Stretches { }).try_explore(.{ name: "stretches", deadlock: false }).verdict
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states, .. } } && states == 64 * 65 / 2 + 128 * 129 / 2
+}
+
+/// A few hundred random strokes of every kind, some of them see-through and some past the edges.
+fn scribble(mut c: Canvas, mut dice: u64, strokes: u64) {
+    c.enter(Area { x: 7, y: 5, w: c.w.to_i32() - 20, h: c.h.to_i32() - 9 })
+    let cover: Vec<u8> = [(i * 37 % 256).to_u8() for i in 0..30u64]
+    for _ in 0..strokes {
+        let r: [i64; 6] = [0; 6]
+        for i in 0..6 {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            r[i] = (dice >> 33).to_i64()
+        }
+        let (w, h) = (c.area.w.to_i64(), c.area.h.to_i64())
+        let a = if r[0] % 3 == 0 { 0xffu32 } else { (r[0] % 256).to_u32() }
+        let over = a << 24 | a / 2 << 16 | a / 3 << 8 | a
+        let (x, y) = (r[1] % w, r[2] % h)
+        let (n, m) = (std.num.min(1 + r[3] % 60, w - x), std.num.min(1 + r[4] % 9, h - y))
+        let share = (r[5] % 256).to_u8()
+        match r[5] / 256 % 9 {
+            0 => c.rect(x - 9, y - 3, n + 9, m + 3, over)
+            1 => c.rect(x, y, 1, m + 20, over)
+            2 => c.cover_column(x.to_i32(), y.to_i32(), m.to_i32(), over, share)
+            3 => c.cover_run(x.to_i32(), y.to_i32(), n.to_i32(), over, share)
+            4 => c.cover_one(x.to_i32(), y.to_i32(), over, share)
+            5 => if x + 1 < w && y + 1 < h { c.cover_pair(x.to_i32(), y.to_i32(), r[4] % 2 == 0, over, share, 255 - share) }
+            6 => c.mask(x.to_i32() - 3, y.to_i32() - 2, 6, 5, cover, over)
+            7 => {
+                c.put_run(x.to_i32(), y.to_i32(), n.to_i32(), over, share)
+                c.note_blocks(y.to_i32(), c.blocks_at(x.to_i32(), n.to_i32()))
+            }
+            _ => c.soft_rect(x.to_f64() + 0.3, y.to_f64() - 0.4, (x + n).to_f64() + 0.6, (y + m).to_f64() + 0.2, over)
+        }
+    }
+}
+
+test "what isn't noted as drawn is ground, what isn't noted as changed equals the row above, and clearing leaves only ground" {
+    let c = Canvas.new()
+    let dice: u64 = 1
+    for (w, h, ground) in [(300u32, 40u32, WHITE), (300, 40, WHITE), (300, 40, 0xff20_1005), (64, 30, WHITE), (1000, 24, WHITE), (40, 300, WHITE)] {
+        for strokes in [3u64, 40, 400] {
+            c.restart(w, h, ground)
+            for i in 0..w.to_u64() * h.to_u64() { assert std.bytes.load_u32_le(c.px, i * 4) == ground }
+            scribble(mut c, mut dice, strokes)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let block = 1u64 << (x >> c.shift)
+                    let now = std.bytes.load_u32_le(c.px, (y * w.to_u64() + x) * 4)
+                    if c.drawn[y] & block == 0 { assert now == ground }
+                    if y > 0 && c.changes[y] & block == 0 { assert now == std.bytes.load_u32_le(c.px, ((y - 1) * w.to_u64() + x) * 4) }
+                }
+            }
+        }
+    }
+}

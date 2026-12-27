@@ -1,7 +1,7 @@
 /// The bloodcharts command: charts in JSON in, PNG files out.
 Package {
     name: "chart_cli"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "chart_cli.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
     test_caps: [.Fs]

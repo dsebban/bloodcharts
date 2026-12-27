@@ -97,7 +97,7 @@ test "a time without a bar is refused with the mark's name" {
         ""
     } catch {
         Unfit.Mark { mark, id, .. } => "$mark $id"
-        _ => "another"
+        e => fail e
     }
     assert named == "1 late"
 }

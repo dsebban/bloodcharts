@@ -314,7 +314,6 @@ priv fn Layout.axis_width(l: Layout, c: chart.Chart, mut w: chart.font.Writer, s
         let format = (c.series[0].precision, c.series[0].min_move)
         let a = l.price.logical_at(1.0)
         let b = l.price.logical_at(l.price.height - 2.0)
-        let first = l.price.first
         // The library rounds the prices themselves, so percentages go to prices and back.
         let low = l.price.unlogical(std.f64.min(l.price.price_of(a), l.price.price_of(b)).floor() + 0.11111111111111)
         let high = l.price.unlogical(std.f64.max(l.price.price_of(a), l.price.price_of(b)).ceil() - 0.11111111111111)
